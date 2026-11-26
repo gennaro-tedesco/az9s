@@ -2,16 +2,22 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"charm.land/bubbles/v2/list"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -21,6 +27,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resourcegraph/armresourcegraph"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 )
 
@@ -219,6 +226,79 @@ func (az *azure) details(ctx context.Context, id string) (string, error) {
 	}
 	out, err := json.MarshalIndent(rows[0], "", "  ")
 	return string(out), err
+}
+
+const previewLimit = 256 << 10
+
+type preview struct {
+	data        []byte
+	total       int64
+	contentType string
+}
+
+func (az *azure) preview(ctx context.Context, account, containerName, name string) (preview, error) {
+	client, err := az.blobClient(account)
+	if err != nil {
+		return preview{}, err
+	}
+	resp, err := client.ServiceClient().NewContainerClient(containerName).NewBlobClient(name).DownloadStream(ctx, &blob.DownloadStreamOptions{Range: blob.HTTPRange{Count: previewLimit}})
+	if err != nil {
+		var re *azcore.ResponseError
+		if errors.As(err, &re) && re.ErrorCode == "InvalidRange" {
+			return preview{}, nil
+		}
+		return preview{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	p := preview{data: data, total: int64(len(data)), contentType: deref(resp.ContentType)}
+	if _, total, ok := strings.Cut(deref(resp.ContentRange), "/"); ok {
+		if n, perr := strconv.ParseInt(total, 10, 64); perr == nil {
+			p.total = n
+		}
+	}
+	return p, err
+}
+
+func (az *azure) blobProperties(ctx context.Context, account, containerName, name string) (string, error) {
+	client, err := az.blobClient(account)
+	if err != nil {
+		return "", err
+	}
+	p, err := client.ServiceClient().NewContainerClient(containerName).NewBlobClient(name).GetProperties(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	size := deref(p.ContentLength)
+	rows := [][2]string{
+		{"name", name},
+		{"container", containerName},
+		{"blob type", string(deref(p.BlobType))},
+		{"content type", deref(p.ContentType)},
+		{"content encoding", deref(p.ContentEncoding)},
+		{"size", fmt.Sprintf("%s (%d bytes)", humanSize(size), size)},
+		{"access tier", deref(p.AccessTier)},
+		{"lease state", string(deref(p.LeaseState))},
+		{"lease status", string(deref(p.LeaseStatus))},
+		{"created", deref(p.CreationTime).Format(time.RFC3339)},
+		{"last modified", deref(p.LastModified).Format(time.RFC3339)},
+		{"etag", string(deref(p.ETag))},
+		{"content md5", base64.StdEncoding.EncodeToString(p.ContentMD5)},
+	}
+	var b strings.Builder
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%-17s %s\n", r[0]+":", r[1])
+	}
+	b.WriteString("metadata:")
+	if len(p.Metadata) == 0 {
+		b.WriteString(" {}\n")
+	} else {
+		b.WriteString("\n")
+		for _, k := range slices.Sorted(maps.Keys(p.Metadata)) {
+			fmt.Fprintf(&b, "  %s: %s\n", k, deref(p.Metadata[k]))
+		}
+	}
+	return b.String(), nil
 }
 
 func portalURL(id string) string {

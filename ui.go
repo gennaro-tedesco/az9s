@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -9,11 +11,11 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/list"
 	"charm.land/bubbles/v2/spinner"
-	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -77,6 +79,18 @@ type detailsMsg struct {
 	err     error
 }
 
+type previewMsg struct {
+	res  item
+	data preview
+	err  error
+}
+
+type propsMsg struct {
+	res  item
+	text string
+	err  error
+}
+
 type statusMsg struct {
 	info string
 	err  error
@@ -92,7 +106,7 @@ type level struct {
 	title   string
 	crumb   string
 	restore string
-	detail  *viewport.Model
+	detail  *pager
 	res     item
 }
 
@@ -163,6 +177,7 @@ var (
 	typeKey     = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "filter type"))
 	downloadKey = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download"))
 	infoKey     = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "details"))
+	previewKey  = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "preview"))
 	openKey     = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "portal"))
 	copyKey     = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy"))
 	refreshKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh"))
@@ -298,6 +313,38 @@ func (m model) details(it item) tea.Cmd {
 	}
 }
 
+func (m model) preview(it item) tea.Cmd {
+	return func() tea.Msg {
+		p, err := m.az.preview(context.Background(), it.account, it.container, it.prefix)
+		return previewMsg{res: it, data: p, err: err}
+	}
+}
+
+func (m model) properties(it item) tea.Cmd {
+	return func() tea.Msg {
+		text, err := m.az.blobProperties(context.Background(), it.account, it.container, it.prefix)
+		return propsMsg{res: it, text: text, err: err}
+	}
+}
+
+func isBinary(data []byte) bool {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return true
+	}
+	for i := 0; i < 4 && i <= len(data); i++ {
+		if utf8.Valid(data[:len(data)-i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m model) pushPager(title, crumb, header, content string, res item) model {
+	p := newPager(header, content, m.width, m.listHeight()-2)
+	m.stack = append(m.stack, level{title: title, crumb: crumb, detail: p, res: res})
+	return m
+}
+
 func openInBrowser(url string) tea.Cmd {
 	return func() tea.Msg {
 		return statusMsg{info: "opened " + url, err: browser.OpenURL(url)}
@@ -356,6 +403,8 @@ func (m model) open(it item) tea.Cmd {
 		})
 	case kindResource:
 		return m.details(it)
+	case kindBlob:
+		return m.preview(it)
 	case kindStorageAccount:
 		return m.fetch(&source{account: it.account, accountID: it.id}, it.account, true, false)
 	case kindContainer, kindFolder:
@@ -479,8 +528,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		for i := range m.stack {
 			m.stack[i].list.SetSize(m.width, m.listHeight())
 			if d := m.stack[i].detail; d != nil {
-				d.SetWidth(m.width)
-				d.SetHeight(m.listHeight() - 2)
+				d.setSize(m.width, m.listHeight()-2)
 			}
 		}
 		return m, nil
@@ -531,7 +579,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		msg.src.marker = msg.next
 		msg.src.done = msg.next == nil
 		if msg.push {
-			l := m.newList(msg.items, msg.title, downloadKey, openKey, copyKey, refreshKey)
+			l := m.newList(msg.items, msg.title, previewKey, downloadKey, openKey, copyKey, refreshKey)
 			m.stack = append(m.stack, level{list: l, src: msg.src, title: msg.title, crumb: crumbFor(msg.src)})
 			return m, nil
 		}
@@ -565,10 +613,31 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			m.err = msg.err
 			return m, nil
 		}
-		vp := viewport.New(viewport.WithWidth(m.width), viewport.WithHeight(m.listHeight()-2))
-		vp.SetContent(msg.content)
-		m.stack = append(m.stack, level{title: msg.res.title, crumb: msg.res.title, detail: &vp, res: msg.res})
-		return m, nil
+		return m.pushPager(msg.res.title, msg.res.title, msg.res.typ, highlight(msg.content, "details.json", "", m.width), msg.res), nil
+	case previewMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		d := msg.data
+		header := fmt.Sprintf("%s · %s", cmp.Or(d.contentType, "unknown type"), humanSize(d.total))
+		if int64(len(d.data)) < d.total {
+			header += fmt.Sprintf(" · showing first %s", humanSize(int64(len(d.data))))
+		}
+		content := highlight(string(d.data), msg.res.prefix, d.contentType, m.width)
+		if isBinary(d.data) {
+			header += " · binary"
+			content = "binary content, press d to download"
+		}
+		return m.pushPager(msg.res.title, msg.res.title, header, content, msg.res), nil
+	case propsMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		return m.pushPager(msg.res.title, msg.res.title+" (properties)", "blob properties", highlight(msg.text, "properties.yaml", "", m.width), msg.res), nil
 	case statusMsg:
 		m.err = msg.err
 		if msg.err != nil {
@@ -599,6 +668,9 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		if top.detail == nil && top.list.FilterState() == list.Filtering {
 			break
 		}
+		if top.detail != nil && top.detail.searching {
+			return m, top.detail.update(msg)
+		}
 		switch msg.String() {
 		case "q":
 			return m, tea.Quit
@@ -620,7 +692,21 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				}
 			}
 			return m, nil
+		case "d":
+			if it, ok := m.selected(); ok && !m.loading {
+				if it.kind == kindContainer || it.kind == kindFolder || it.kind == kindBlob {
+					m.loading = true
+					m.err = nil
+					m.info = ""
+					return m, m.download(it)
+				}
+			}
+			return m, nil
 		case "esc":
+			if top.detail != nil && top.detail.query != "" {
+				top.detail.clearSearch()
+				return m, nil
+			}
 			if top.detail == nil && top.list.FilterState() == list.FilterApplied {
 				current := selectedKey(top.list)
 				var cmd tea.Cmd
@@ -635,11 +721,15 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			}
 		}
 		if top.detail != nil {
-			var cmd tea.Cmd
-			*top.detail, cmd = top.detail.Update(msg)
-			return m, cmd
+			return m, top.detail.update(msg)
 		}
 		switch msg.String() {
+		case "p":
+			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && it.kind == kindBlob {
+				m.loading = true
+				m.err, m.info = nil, ""
+				return m, m.preview(it)
+			}
 		case "r":
 			if m.loading {
 				return m, nil
@@ -659,18 +749,16 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				return m, nil
 			}
 		case "i":
-			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && (it.kind == kindResource || it.kind == kindStorageAccount) {
-				m.loading = true
-				m.err, m.info = nil, ""
-				return m, m.details(it)
-			}
-		case "d":
 			if it, ok := top.list.SelectedItem().(item); ok && !m.loading {
-				if it.kind == kindContainer || it.kind == kindFolder || it.kind == kindBlob {
+				switch it.kind {
+				case kindResource, kindStorageAccount:
 					m.loading = true
-					m.err = nil
-					m.info = ""
-					return m, m.download(it)
+					m.err, m.info = nil, ""
+					return m, m.details(it)
+				case kindBlob:
+					m.loading = true
+					m.err, m.info = nil, ""
+					return m, m.properties(it)
 				}
 			}
 		case "enter":
@@ -701,9 +789,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 	}
 	top := &m.stack[len(m.stack)-1]
 	if top.detail != nil {
-		var cmd tea.Cmd
-		*top.detail, cmd = top.detail.Update(msg)
-		return m, cmd
+		return m, top.detail.update(msg)
 	}
 	var cmd tea.Cmd
 	top.list, cmd = top.list.Update(msg)
@@ -713,12 +799,12 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 func (m model) View() tea.View {
 	content := ""
 	fetching := false
-	detail := false
+	var detail *pager
 	if len(m.stack) > 0 {
 		top := m.stack[len(m.stack)-1]
 		if top.detail != nil {
-			detail = true
-			content = titleStyle.Render(top.title) + "\n\n" + top.detail.View()
+			detail = top.detail
+			content = detail.view(top.title)
 		} else {
 			content = top.list.View()
 			fetching = top.src != nil && top.src.fetching
@@ -726,14 +812,16 @@ func (m model) View() tea.View {
 	}
 	status := ""
 	switch {
+	case detail != nil && detail.searching:
+		status = detail.status()
 	case m.loading || fetching:
 		status = m.spinner.View() + " loading…"
 	case m.err != nil:
 		status = errStyle.Render("error: " + shortError(m.err))
 	case m.info != "":
 		status = infoStyle.Render(m.info)
-	case detail:
-		status = rightStyle.Render("↑/↓ scroll · o portal · y copy id · esc back · q quit")
+	case detail != nil:
+		status = detail.status()
 	}
 	v := tea.NewView(m.breadcrumb() + "\n" + content + "\n" + ansi.Truncate(status, m.width, "…"))
 	v.AltScreen = true
