@@ -1,0 +1,400 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	"charm.land/bubbles/v2/list"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resourcegraph/armresourcegraph"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
+)
+
+type kind int
+
+const (
+	kindSubscription kind = iota
+	kindResource
+	kindStorageAccount
+	kindContainer
+	kindFolder
+	kindBlob
+	kindTypeChoice
+	kindAllResources
+)
+
+const allSubscriptions = "*"
+
+const (
+	iconSubscription = ""
+	iconContainer    = ""
+	iconFolder       = ""
+	iconBlob         = ""
+	iconFilter       = ""
+	iconDefault      = ""
+	iconAll          = "\uf03a"
+)
+
+var typeIcons = map[string]string{
+	"microsoft.storage/storageaccounts":                "",
+	"microsoft.keyvault/vaults":                        "",
+	"microsoft.containerservice/managedclusters":       "",
+	"microsoft.containerregistry/registries":           "",
+	"microsoft.compute/virtualmachines":                "",
+	"microsoft.compute/disks":                          "",
+	"microsoft.web/sites":                              "",
+	"microsoft.web/serverfarms":                        "",
+	"microsoft.managedidentity/userassignedidentities": "",
+}
+
+var providerIcons = map[string]string{
+	"microsoft.network":             "",
+	"microsoft.sql":                 "",
+	"microsoft.documentdb":          "",
+	"microsoft.dbforpostgresql":     "",
+	"microsoft.dbformysql":          "",
+	"microsoft.insights":            "",
+	"microsoft.operationalinsights": "",
+	"microsoft.servicebus":          "",
+	"microsoft.eventhub":            "",
+	"microsoft.cognitiveservices":   "",
+}
+
+func typeIcon(typ string) string {
+	typ = strings.ToLower(typ)
+	if icon, ok := typeIcons[typ]; ok {
+		return icon
+	}
+	provider, _, _ := strings.Cut(typ, "/")
+	if icon, ok := providerIcons[provider]; ok {
+		return icon
+	}
+	return iconDefault
+}
+
+type item struct {
+	kind         kind
+	icon         string
+	title        string
+	desc         string
+	typ          string
+	right        string
+	id           string
+	etag         string
+	access       string
+	subscription string
+	account      string
+	container    string
+	prefix       string
+}
+
+func (i item) countKey() string { return i.account + "/" + i.container + "/" + i.prefix }
+
+func (i item) Title() string       { return i.icon + "  " + i.title }
+func (i item) Description() string { return i.desc }
+func (i item) FilterValue() string { return i.title }
+
+type azure struct {
+	cred    azcore.TokenCredential
+	mu      sync.Mutex
+	clients map[string]*azblob.Client
+}
+
+func deref[T any](p *T) T {
+	var zero T
+	if p == nil {
+		return zero
+	}
+	return *p
+}
+
+func sortItems(items []list.Item) []list.Item {
+	sort.SliceStable(items, func(a, b int) bool {
+		return strings.ToLower(items[a].(item).title) < strings.ToLower(items[b].(item).title)
+	})
+	return items
+}
+
+func (az *azure) subscriptions(ctx context.Context) ([]list.Item, error) {
+	client, err := armsubscriptions.NewClient(az.cred, nil)
+	if err != nil {
+		return nil, err
+	}
+	var items []list.Item
+	pager := client.NewListPager(nil)
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range page.Value {
+			id := deref(s.SubscriptionID)
+			items = append(items, item{kind: kindSubscription, icon: iconSubscription, title: deref(s.DisplayName), desc: id, id: "/subscriptions/" + id, subscription: id})
+		}
+	}
+	return sortItems(items), nil
+}
+
+func (az *azure) allResources(ctx context.Context) (map[string][]list.Item, error) {
+	client, err := armresourcegraph.NewClient(az.cred, nil)
+	if err != nil {
+		return nil, err
+	}
+	req := armresourcegraph.QueryRequest{
+		Query:   to.Ptr("Resources | order by id asc | project id, name, type, resourceGroup, location, subscriptionId"),
+		Options: &armresourcegraph.QueryRequestOptions{ResultFormat: to.Ptr(armresourcegraph.ResultFormatObjectArray)},
+	}
+	bySubscription := map[string][]list.Item{}
+	for {
+		resp, err := client.Resources(ctx, req, nil)
+		if err != nil {
+			return nil, err
+		}
+		rows, _ := resp.Data.([]any)
+		for _, row := range rows {
+			r, ok := row.(map[string]any)
+			if !ok {
+				continue
+			}
+			field := func(name string) string {
+				s, _ := r[name].(string)
+				return s
+			}
+			name, typ, sub := field("name"), field("type"), field("subscriptionId")
+			k := kindResource
+			if strings.EqualFold(typ, "Microsoft.Storage/storageAccounts") {
+				k = kindStorageAccount
+			}
+			bySubscription[sub] = append(bySubscription[sub], item{
+				kind:         k,
+				icon:         typeIcon(typ),
+				title:        name,
+				desc:         fmt.Sprintf("%s · %s · %s", typ, field("resourceGroup"), field("location")),
+				typ:          typ,
+				id:           field("id"),
+				subscription: sub,
+				account:      name,
+			})
+		}
+		if resp.SkipToken == nil {
+			break
+		}
+		req.Options.SkipToken = resp.SkipToken
+	}
+	for sub := range bySubscription {
+		sortItems(bySubscription[sub])
+	}
+	return bySubscription, nil
+}
+
+func (az *azure) details(ctx context.Context, id string) (string, error) {
+	client, err := armresourcegraph.NewClient(az.cred, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Resources(ctx, armresourcegraph.QueryRequest{
+		Query:   to.Ptr(fmt.Sprintf("Resources | where id =~ '%s'", id)),
+		Options: &armresourcegraph.QueryRequestOptions{ResultFormat: to.Ptr(armresourcegraph.ResultFormatObjectArray)},
+	}, nil)
+	if err != nil {
+		return "", err
+	}
+	rows, _ := resp.Data.([]any)
+	if len(rows) == 0 {
+		return "", fmt.Errorf("resource not found: %s", id)
+	}
+	out, err := json.MarshalIndent(rows[0], "", "  ")
+	return string(out), err
+}
+
+func portalURL(id string) string {
+	return "https://portal.azure.com/#resource" + id
+}
+
+func containerPortalURL(accountID, containerName, etag, access string) string {
+	return "https://portal.azure.com/#view/Microsoft_Azure_Storage/ContainerMenuBlade/~/overview/storageAccountId/" + url.PathEscape(accountID) +
+		"/path/" + url.PathEscape(containerName) + "/etag/" + url.PathEscape(etag) + "/defaultId//publicAccessVal/" + access
+}
+
+func blobURL(account, containerName, name string) string {
+	return (&url.URL{Scheme: "https", Host: account + ".blob.core.windows.net", Path: "/" + containerName + "/" + name}).String()
+}
+
+func (az *azure) blobClient(account string) (*azblob.Client, error) {
+	az.mu.Lock()
+	defer az.mu.Unlock()
+	if client, ok := az.clients[account]; ok {
+		return client, nil
+	}
+	opts := &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{Retry: policy.RetryOptions{MaxRetries: 1}}}
+	client, err := azblob.NewClient(fmt.Sprintf("https://%s.blob.core.windows.net/", account), az.cred, opts)
+	if err != nil {
+		return nil, err
+	}
+	az.clients[account] = client
+	return client, nil
+}
+
+func nextMarker(marker *string) *string {
+	if deref(marker) == "" {
+		return nil
+	}
+	return marker
+}
+
+func (az *azure) page(ctx context.Context, account, containerName, prefix, search string, marker *string) ([]list.Item, *string, error) {
+	client, err := az.blobClient(account)
+	if err != nil {
+		return nil, nil, err
+	}
+	if containerName == "" {
+		page, err := client.NewListContainersPager(&azblob.ListContainersOptions{Prefix: &search, Marker: marker}).NextPage(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		var items []list.Item
+		for _, c := range page.ContainerItems {
+			desc := "container"
+			if c.Properties != nil && c.Properties.LastModified != nil {
+				desc = "modified " + c.Properties.LastModified.Format("2006-01-02 15:04")
+			}
+			it := item{kind: kindContainer, icon: iconContainer, title: deref(c.Name), desc: desc, account: account, container: deref(c.Name), access: "None"}
+			if c.Properties != nil {
+				it.etag = string(deref(c.Properties.ETag))
+				if a := string(deref(c.Properties.PublicAccess)); a != "" {
+					it.access = strings.ToUpper(a[:1]) + a[1:]
+				}
+			}
+			items = append(items, it)
+		}
+		return items, nextMarker(page.NextMarker), nil
+	}
+	full := prefix + search
+	page, err := client.ServiceClient().NewContainerClient(containerName).NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{Prefix: &full, Marker: marker}).NextPage(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var items []list.Item
+	for _, p := range page.Segment.BlobPrefixes {
+		name := deref(p.Name)
+		items = append(items, item{kind: kindFolder, icon: iconFolder, title: strings.TrimPrefix(name, prefix), desc: "folder", account: account, container: containerName, prefix: name})
+	}
+	for _, b := range page.Segment.BlobItems {
+		it := item{kind: kindBlob, icon: iconBlob, title: strings.TrimPrefix(deref(b.Name), prefix), account: account, container: containerName, prefix: deref(b.Name)}
+		if b.Properties != nil {
+			it.right = humanSize(deref(b.Properties.ContentLength))
+			if b.Properties.LastModified != nil {
+				it.desc = "modified " + b.Properties.LastModified.Format("2006-01-02 15:04")
+			}
+		}
+		items = append(items, it)
+	}
+	return items, nextMarker(page.NextMarker), nil
+}
+
+func (az *azure) countChildren(ctx context.Context, account, containerName, prefix string) string {
+	client, err := az.blobClient(account)
+	if err != nil {
+		return "–"
+	}
+	page, err := client.ServiceClient().NewContainerClient(containerName).NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{Prefix: &prefix}).NextPage(ctx)
+	if err != nil {
+		return "–"
+	}
+	folders, files := len(page.Segment.BlobPrefixes), len(page.Segment.BlobItems)
+	if nextMarker(page.NextMarker) != nil {
+		return fmt.Sprintf("%d+ items", folders+files)
+	}
+	if folders+files == 0 {
+		return "empty"
+	}
+	return fmt.Sprintf("%d folders · %d files", folders, files)
+}
+
+func localPath(containerName, blobName string) (string, error) {
+	name := filepath.FromSlash(blobName)
+	if name != "" && !filepath.IsLocal(name) {
+		return "", fmt.Errorf("unsafe blob name %q", blobName)
+	}
+	return filepath.Join(containerName, name), nil
+}
+
+func (az *azure) download(ctx context.Context, account, containerName, prefix string, single bool) (int, int64, error) {
+	client, err := az.blobClient(account)
+	if err != nil {
+		return 0, 0, err
+	}
+	names := []string{prefix}
+	if !single {
+		names = nil
+		pager := client.NewListBlobsFlatPager(containerName, &azblob.ListBlobsFlatOptions{Prefix: &prefix})
+		for pager.More() {
+			page, err := pager.NextPage(ctx)
+			if err != nil {
+				return 0, 0, err
+			}
+			for _, b := range page.Segment.BlobItems {
+				if name := deref(b.Name); !strings.HasSuffix(name, "/") {
+					names = append(names, name)
+				}
+			}
+		}
+	}
+	var total int64
+	for i, name := range names {
+		path, err := localPath(containerName, name)
+		if err != nil {
+			return i, total, err
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return i, total, err
+		}
+		f, err := os.Create(path)
+		if err != nil {
+			return i, total, err
+		}
+		n, err := client.DownloadFile(ctx, containerName, name, f, nil)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return i, total, err
+		}
+		total += n
+	}
+	return len(names), total, nil
+}
+
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func shortError(err error) string {
+	var re *azcore.ResponseError
+	if errors.As(err, &re) {
+		return fmt.Sprintf("%d %s", re.StatusCode, re.ErrorCode)
+	}
+	msg, _, _ := strings.Cut(err.Error(), "\n")
+	return msg
+}

@@ -1,0 +1,678 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/list"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/pkg/browser"
+)
+
+const (
+	prefetchThreshold = 20
+	rowIndent         = 2
+	infoTimeout       = 3 * time.Second
+)
+
+type loadedMsg struct {
+	title     string
+	items     []list.Item
+	resources map[string][]list.Item
+	refresh   bool
+	err       error
+}
+
+type source struct {
+	account   string
+	accountID string
+	container string
+	etag      string
+	access    string
+	prefix    string
+	search    string
+	marker    *string
+	done      bool
+	fetching  bool
+	gen       int
+}
+
+type pageMsg struct {
+	src   *source
+	gen   int
+	title string
+	items []list.Item
+	next  *string
+	err   error
+	push  bool
+	reset bool
+}
+
+type countMsg struct {
+	key  string
+	text string
+}
+
+type downloadedMsg struct {
+	files int
+	bytes int64
+	path  string
+	err   error
+}
+
+type detailsMsg struct {
+	res     item
+	content string
+	err     error
+}
+
+type statusMsg struct {
+	info string
+	err  error
+}
+
+type clearInfoMsg struct {
+	id int
+}
+
+type level struct {
+	list   list.Model
+	src    *source
+	title  string
+	detail *viewport.Model
+	res    item
+}
+
+var (
+	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	infoStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
+	rightStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	titleStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Padding(0, 1)
+	typeKey     = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "filter type"))
+	downloadKey = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download"))
+	searchKey   = key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "prefix search"))
+	infoKey     = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "details"))
+	openKey     = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "portal"))
+	copyKey     = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy"))
+	refreshKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh"))
+)
+
+type delegate struct {
+	list.DefaultDelegate
+	counts map[string]string
+}
+
+func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
+	right := ""
+	if it, ok := li.(item); ok {
+		right = it.right
+		if it.kind == kindContainer || it.kind == kindFolder {
+			right = d.counts[it.countKey()]
+		}
+		if right != "" {
+			it.title = ansi.Truncate(it.title, m.Width()-rowIndent-lipgloss.Width(it.icon+"  ")-lipgloss.Width(right)-2, "…")
+			li = it
+		}
+	}
+	var b strings.Builder
+	d.DefaultDelegate.Render(&b, m, index, li)
+	lines := strings.Split(b.String(), "\n")
+	if gap := m.Width() - lipgloss.Width(lines[0]) - lipgloss.Width(right) - 1; right != "" && gap > 0 {
+		lines[0] += strings.Repeat(" ", gap) + rightStyle.Render(right)
+	}
+	fmt.Fprint(w, strings.Join(lines, "\n"))
+}
+
+type model struct {
+	az               *azure
+	stack            []level
+	resources        map[string][]list.Item
+	subNames         map[string]string
+	counts           map[string]string
+	subscription     string
+	subscriptionName string
+	typeFilter       string
+	spinner          spinner.Model
+	input            textinput.Model
+	searching        bool
+	loading          bool
+	err              error
+	info             string
+	infoID           int
+	width            int
+	height           int
+}
+
+func (m *model) flash(text string) tea.Cmd {
+	m.info = text
+	m.infoID++
+	id := m.infoID
+	return tea.Tick(infoTimeout, func(time.Time) tea.Msg { return clearInfoMsg{id: id} })
+}
+
+func newModel(az *azure) model {
+	input := textinput.New()
+	input.Prompt = "prefix: "
+	return model{az: az, spinner: spinner.New(), input: input, counts: map[string]string{}, loading: true}
+}
+
+func (m model) newList(items []list.Item, title string, help ...key.Binding) list.Model {
+	l := list.New(items, delegate{DefaultDelegate: list.NewDefaultDelegate(), counts: m.counts}, m.width, m.listHeight())
+	l.Title = title
+	l.AdditionalShortHelpKeys = func() []key.Binding { return help }
+	return l
+}
+
+func load(title string, fetch func(context.Context) ([]list.Item, error)) tea.Cmd {
+	return func() tea.Msg {
+		items, err := fetch(context.Background())
+		return loadedMsg{title: title, items: items, err: err}
+	}
+}
+
+func (m model) loadAll(refresh bool) tea.Cmd {
+	return func() tea.Msg {
+		ctx := context.Background()
+		subs, err := m.az.subscriptions(ctx)
+		if err != nil {
+			return loadedMsg{err: err, refresh: refresh}
+		}
+		resources, err := m.az.allResources(ctx)
+		return loadedMsg{title: "Subscriptions", items: subs, resources: resources, refresh: refresh, err: err}
+	}
+}
+
+func (m model) fetch(src *source, title string, push, reset bool) tea.Cmd {
+	src.fetching = true
+	gen, marker := src.gen, src.marker
+	account, accountID, containerName, prefix, search := src.account, src.accountID, src.container, src.prefix, src.search
+	etag, access := src.etag, src.access
+	return func() tea.Msg {
+		items, next, err := m.az.page(context.Background(), account, containerName, prefix, search, marker)
+		for i := range items {
+			it := items[i].(item)
+			it.id = accountID
+			if containerName != "" {
+				it.etag, it.access = etag, access
+			}
+			items[i] = it
+		}
+		return pageMsg{src: src, gen: gen, title: title, items: items, next: next, err: err, push: push, reset: reset}
+	}
+}
+
+func (m model) count(it item) tea.Cmd {
+	return func() tea.Msg {
+		return countMsg{key: it.countKey(), text: m.az.countChildren(context.Background(), it.account, it.container, it.prefix)}
+	}
+}
+
+func (m model) download(it item) tea.Cmd {
+	return func() tea.Msg {
+		path, _ := localPath(it.container, it.prefix)
+		files, bytes, err := m.az.download(context.Background(), it.account, it.container, it.prefix, it.kind == kindBlob)
+		return downloadedMsg{files: files, bytes: bytes, path: path, err: err}
+	}
+}
+
+func (m model) details(it item) tea.Cmd {
+	return func() tea.Msg {
+		content, err := m.az.details(context.Background(), it.id)
+		return detailsMsg{res: it, content: content, err: err}
+	}
+}
+
+func openInBrowser(url string) tea.Cmd {
+	return func() tea.Msg {
+		return statusMsg{info: "opened " + url, err: browser.OpenURL(url)}
+	}
+}
+
+func (m model) Init() tea.Cmd {
+	return tea.Batch(m.spinner.Tick, m.loadAll(false))
+}
+
+func (m model) subscriptionItems(subs []list.Item) []list.Item {
+	total := 0
+	for _, r := range m.resources {
+		total += len(r)
+	}
+	all := item{kind: kindAllResources, icon: iconAll, title: "All resources", desc: fmt.Sprintf("%d resources across %d subscriptions", total, len(subs)), subscription: allSubscriptions}
+	return append([]list.Item{all}, subs...)
+}
+
+func (m model) resourcesFor(sub, typ string) []list.Item {
+	var src []list.Item
+	if sub == allSubscriptions {
+		for _, rs := range m.resources {
+			for _, r := range rs {
+				it := r.(item)
+				it.desc += " · " + m.subNames[it.subscription]
+				src = append(src, it)
+			}
+		}
+		sortItems(src)
+	} else {
+		src = m.resources[sub]
+	}
+	var items []list.Item
+	for _, r := range src {
+		if typ == "" || r.(item).typ == typ {
+			items = append(items, r)
+		}
+	}
+	return items
+}
+
+func (m model) resourcesTitle() string {
+	if m.typeFilter == "" {
+		return m.subscriptionName
+	}
+	return m.subscriptionName + " · " + m.typeFilter
+}
+
+func (m model) open(it item) tea.Cmd {
+	switch it.kind {
+	case kindSubscription, kindAllResources:
+		items := m.resourcesFor(it.subscription, "")
+		return load(it.title, func(context.Context) ([]list.Item, error) {
+			return items, nil
+		})
+	case kindResource:
+		return m.details(it)
+	case kindStorageAccount:
+		return m.fetch(&source{account: it.account, accountID: it.id}, it.account, true, false)
+	case kindContainer, kindFolder:
+		return m.fetch(&source{account: it.account, accountID: it.id, container: it.container, etag: it.etag, access: it.access, prefix: it.prefix}, it.account+"/"+it.container+"/"+it.prefix, true, false)
+	}
+	return nil
+}
+
+func (m model) search(lv *level, text string) tea.Cmd {
+	lv.src.search = text
+	lv.src.gen++
+	lv.src.marker = nil
+	lv.src.done = false
+	lv.list.Title = lv.title
+	if text != "" {
+		lv.list.Title += " · prefix: " + text
+	}
+	return m.fetch(lv.src, lv.title, false, true)
+}
+
+func (m model) typeChoices() []list.Item {
+	all := m.resourcesFor(m.subscription, "")
+	counts := map[string]int{}
+	for _, r := range all {
+		counts[r.(item).typ]++
+	}
+	types := make([]string, 0, len(counts))
+	for t := range counts {
+		types = append(types, t)
+	}
+	sort.Strings(types)
+	items := []list.Item{item{kind: kindTypeChoice, icon: iconFilter, title: "All types", desc: fmt.Sprintf("%d resources", len(all))}}
+	for _, t := range types {
+		items = append(items, item{kind: kindTypeChoice, icon: typeIcon(t), title: t, desc: fmt.Sprintf("%d resources", counts[t]), typ: t})
+	}
+	return items
+}
+
+func (m model) applyTypeFilter(typ string) (model, tea.Cmd) {
+	m.stack = m.stack[:len(m.stack)-1]
+	m.typeFilter = typ
+	view := &m.stack[len(m.stack)-1].list
+	view.Title = m.resourcesTitle()
+	view.ResetSelected()
+	return m, view.SetItems(m.resourcesFor(m.subscription, typ))
+}
+
+func (m model) selected() (item, bool) {
+	if len(m.stack) == 0 {
+		return item{}, false
+	}
+	top := m.stack[len(m.stack)-1]
+	if top.detail != nil {
+		return top.res, true
+	}
+	it, ok := top.list.SelectedItem().(item)
+	return it, ok
+}
+
+func (m model) copyTarget(it item) string {
+	switch it.kind {
+	case kindContainer, kindFolder, kindBlob:
+		return blobURL(it.account, it.container, it.prefix)
+	}
+	return it.id
+}
+
+func (m model) listHeight() int {
+	return m.height - 1
+}
+
+func (m model) after() tea.Cmd {
+	if len(m.stack) == 0 {
+		return nil
+	}
+	top := m.stack[len(m.stack)-1]
+	if top.detail != nil {
+		return nil
+	}
+	var cmds []tea.Cmd
+	if src := top.src; src != nil && !src.done && !src.fetching && len(top.list.Items())-top.list.Index() <= prefetchThreshold {
+		cmds = append(cmds, m.fetch(src, top.title, false, false))
+	}
+	visible := top.list.VisibleItems()
+	pager := top.list.Paginator
+	start, end := pager.GetSliceBounds(len(visible))
+	for _, li := range visible[start:end] {
+		it, ok := li.(item)
+		if !ok || (it.kind != kindContainer && it.kind != kindFolder) {
+			continue
+		}
+		if _, ok := m.counts[it.countKey()]; !ok {
+			m.counts[it.countKey()] = "…"
+			cmds = append(cmds, m.count(it))
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	return next, tea.Batch(cmd, next.after())
+}
+
+func (m model) update(msg tea.Msg) (model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		for i := range m.stack {
+			m.stack[i].list.SetSize(m.width, m.listHeight())
+			if d := m.stack[i].detail; d != nil {
+				d.SetWidth(m.width)
+				d.SetHeight(m.listHeight() - 2)
+			}
+		}
+		return m, nil
+	case loadedMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		if msg.resources != nil {
+			m.resources = msg.resources
+			m.subNames = map[string]string{}
+			for _, s := range msg.items {
+				m.subNames[s.(item).subscription] = s.(item).title
+			}
+			subs := m.subscriptionItems(msg.items)
+			if msg.refresh {
+				cmds := []tea.Cmd{m.flash("refreshed"), m.stack[0].list.SetItems(subs)}
+				if len(m.stack) > 1 && m.stack[1].src == nil && m.stack[1].detail == nil {
+					cmds = append(cmds, m.stack[1].list.SetItems(m.resourcesFor(m.subscription, m.typeFilter)))
+				}
+				return m, tea.Batch(cmds...)
+			}
+			m.stack = append(m.stack, level{list: m.newList(subs, msg.title, refreshKey, openKey, copyKey), title: msg.title})
+			return m, nil
+		}
+		m.stack = append(m.stack, level{list: m.newList(msg.items, msg.title, typeKey, infoKey, openKey, copyKey, refreshKey), title: msg.title})
+		return m, nil
+	case pageMsg:
+		if msg.gen != msg.src.gen {
+			return m, nil
+		}
+		msg.src.fetching = false
+		if msg.push {
+			m.loading = false
+		}
+		if msg.err != nil {
+			msg.src.done = true
+			m.err = msg.err
+			return m, nil
+		}
+		msg.src.marker = msg.next
+		msg.src.done = msg.next == nil
+		if msg.push {
+			l := m.newList(msg.items, msg.title, searchKey, downloadKey, openKey, copyKey, refreshKey)
+			l.SetFilteringEnabled(false)
+			m.stack = append(m.stack, level{list: l, src: msg.src, title: msg.title})
+			return m, nil
+		}
+		for i := range m.stack {
+			if lv := &m.stack[i]; lv.src == msg.src {
+				if msg.reset {
+					lv.list.ResetSelected()
+					return m, lv.list.SetItems(msg.items)
+				}
+				return m, lv.list.SetItems(append(slices.Clone(lv.list.Items()), msg.items...))
+			}
+		}
+		return m, nil
+	case countMsg:
+		m.counts[msg.key] = msg.text
+		return m, nil
+	case downloadedMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		cmd := m.flash(fmt.Sprintf("downloaded %d file(s), %s → ./%s", msg.files, humanSize(msg.bytes), msg.path))
+		return m, cmd
+	case detailsMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		vp := viewport.New(viewport.WithWidth(m.width), viewport.WithHeight(m.listHeight()-2))
+		vp.SetContent(msg.content)
+		m.stack = append(m.stack, level{title: msg.res.title, detail: &vp, res: msg.res})
+		return m, nil
+	case statusMsg:
+		m.err = msg.err
+		if msg.err != nil {
+			return m, nil
+		}
+		cmd := m.flash(msg.info)
+		return m, cmd
+	case clearInfoMsg:
+		if msg.id == m.infoID {
+			m.info = ""
+		}
+		return m, nil
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+	case tea.KeyPressMsg:
+		if msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+		if m.searching {
+			switch msg.String() {
+			case "enter":
+				m.searching = false
+				m.input.Blur()
+				m.err = nil
+				return m, m.search(&m.stack[len(m.stack)-1], m.input.Value())
+			case "esc":
+				m.searching = false
+				m.input.Blur()
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			return m, cmd
+		}
+		if len(m.stack) == 0 {
+			if msg.String() == "q" {
+				return m, tea.Quit
+			}
+			return m, nil
+		}
+		top := &m.stack[len(m.stack)-1]
+		if top.detail == nil && top.list.FilterState() == list.Filtering {
+			break
+		}
+		switch msg.String() {
+		case "q":
+			return m, tea.Quit
+		case "o":
+			if it, ok := m.selected(); ok && it.id != "" {
+				m.err, m.info = nil, ""
+				if it.kind == kindContainer || it.kind == kindFolder || it.kind == kindBlob {
+					return m, openInBrowser(containerPortalURL(it.id, it.container, it.etag, it.access))
+				}
+				return m, openInBrowser(portalURL(it.id))
+			}
+			return m, nil
+		case "y":
+			if it, ok := m.selected(); ok {
+				if text := m.copyTarget(it); text != "" {
+					m.err = nil
+					cmd := m.flash("copied " + text)
+					return m, tea.Batch(tea.SetClipboard(text), cmd)
+				}
+			}
+			return m, nil
+		case "esc":
+			if top.src != nil && top.src.search != "" {
+				m.err = nil
+				return m, m.search(top, "")
+			}
+			if (top.detail != nil || top.list.FilterState() == list.Unfiltered) && len(m.stack) > 1 {
+				m.stack = m.stack[:len(m.stack)-1]
+				m.err = nil
+				return m, nil
+			}
+		}
+		if top.detail != nil {
+			var cmd tea.Cmd
+			*top.detail, cmd = top.detail.Update(msg)
+			return m, cmd
+		}
+		switch msg.String() {
+		case "/":
+			if top.src != nil {
+				m.searching = true
+				m.input.SetValue(top.src.search)
+				m.input.CursorEnd()
+				return m, m.input.Focus()
+			}
+		case "r":
+			if m.loading {
+				return m, nil
+			}
+			m.err, m.info = nil, ""
+			if top.src != nil {
+				clear(m.counts)
+				return m, m.search(top, top.src.search)
+			}
+			if len(m.stack) <= 2 {
+				m.loading = true
+				return m, m.loadAll(true)
+			}
+		case "t":
+			if len(m.stack) == 2 && !m.loading {
+				m.stack = append(m.stack, level{list: m.newList(m.typeChoices(), "Filter "+m.subscriptionName+" by type")})
+				return m, nil
+			}
+		case "i":
+			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && (it.kind == kindResource || it.kind == kindStorageAccount) {
+				m.loading = true
+				m.err, m.info = nil, ""
+				return m, m.details(it)
+			}
+		case "d":
+			if it, ok := top.list.SelectedItem().(item); ok && !m.loading {
+				if it.kind == kindContainer || it.kind == kindFolder || it.kind == kindBlob {
+					m.loading = true
+					m.err = nil
+					m.info = ""
+					return m, m.download(it)
+				}
+			}
+		case "enter":
+			if m.loading {
+				return m, nil
+			}
+			m.info = ""
+			it, ok := top.list.SelectedItem().(item)
+			if !ok {
+				return m, nil
+			}
+			if it.kind == kindTypeChoice {
+				return m.applyTypeFilter(it.typ)
+			}
+			if it.kind == kindSubscription || it.kind == kindAllResources {
+				m.subscription, m.subscriptionName, m.typeFilter = it.subscription, it.title, ""
+			}
+			if cmd := m.open(it); cmd != nil {
+				m.loading = true
+				m.err = nil
+				return m, cmd
+			}
+			return m, nil
+		}
+	}
+	if len(m.stack) == 0 {
+		return m, nil
+	}
+	top := &m.stack[len(m.stack)-1]
+	if top.detail != nil {
+		var cmd tea.Cmd
+		*top.detail, cmd = top.detail.Update(msg)
+		return m, cmd
+	}
+	var cmd tea.Cmd
+	top.list, cmd = top.list.Update(msg)
+	return m, cmd
+}
+
+func (m model) View() tea.View {
+	content := ""
+	fetching := false
+	detail := false
+	if len(m.stack) > 0 {
+		top := m.stack[len(m.stack)-1]
+		if top.detail != nil {
+			detail = true
+			content = titleStyle.Render(top.title) + "\n\n" + top.detail.View()
+		} else {
+			content = top.list.View()
+			fetching = top.src != nil && top.src.fetching
+		}
+	}
+	status := ""
+	switch {
+	case m.searching:
+		status = m.input.View()
+	case m.loading || fetching:
+		status = m.spinner.View() + " loading…"
+	case m.err != nil:
+		status = errStyle.Render("error: " + shortError(m.err))
+	case m.info != "":
+		status = infoStyle.Render(m.info)
+	case detail:
+		status = rightStyle.Render("↑/↓ scroll · o portal · y copy id · esc back · q quit")
+	}
+	v := tea.NewView(content + "\n" + ansi.Truncate(status, m.width, "…"))
+	v.AltScreen = true
+	return v
+}
