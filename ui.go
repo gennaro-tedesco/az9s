@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -15,6 +16,7 @@ import (
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/list"
+	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -66,11 +68,32 @@ type countMsg struct {
 	text string
 }
 
-type downloadedMsg struct {
-	files int
-	bytes int64
-	path  string
+type planMsg struct {
+	files []dlFile
 	err   error
+}
+
+type dlProgressMsg struct {
+	done  int
+	bytes int64
+}
+
+type dlDoneMsg struct {
+	err error
+}
+
+type dlState struct {
+	it       item
+	path     string
+	files    []dlFile
+	total    int64
+	done     int
+	bytes    int64
+	ctx      context.Context
+	cancel   context.CancelFunc
+	scanning bool
+	confirm  bool
+	ch       chan tea.Msg
 }
 
 type detailsMsg struct {
@@ -174,6 +197,7 @@ var (
 	rightStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	titleStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Padding(0, 1)
 	crumbStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Padding(0, 1)
+	warnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Bold(true)
 	typeKey     = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "filter type"))
 	downloadKey = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download"))
 	infoKey     = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "details"))
@@ -219,6 +243,8 @@ type model struct {
 	subscriptionName string
 	typeFilter       string
 	spinner          spinner.Model
+	bar              progress.Model
+	dl               *dlState
 	loading          bool
 	err              error
 	info             string
@@ -235,7 +261,7 @@ func (m *model) flash(text string) tea.Cmd {
 }
 
 func newModel(az *azure) model {
-	return model{az: az, spinner: spinner.New(), counts: map[string]string{}, loading: true}
+	return model{az: az, spinner: spinner.New(), bar: progress.New(progress.WithWidth(24)), counts: map[string]string{}, loading: true}
 }
 
 func (m model) newList(items []list.Item, title string, help ...key.Binding) list.Model {
@@ -298,12 +324,53 @@ func (m model) count(it item) tea.Cmd {
 	}
 }
 
-func (m model) download(it item) tea.Cmd {
+func (m *model) startDownload(it item) tea.Cmd {
+	ctx, cancel := context.WithCancel(context.Background())
+	path, _ := localPath(it.container, it.prefix)
+	m.dl = &dlState{it: it, path: path, ctx: ctx, cancel: cancel, scanning: true}
+	az := m.az
 	return func() tea.Msg {
-		path, _ := localPath(it.container, it.prefix)
-		files, bytes, err := m.az.download(context.Background(), it.account, it.container, it.prefix, it.kind == kindBlob)
-		return downloadedMsg{files: files, bytes: bytes, path: path, err: err}
+		files, err := az.planDownload(ctx, it.account, it.container, it.prefix, it.kind == kindBlob)
+		return planMsg{files: files, err: err}
 	}
+}
+
+func listen(ch chan tea.Msg) tea.Cmd {
+	return func() tea.Msg { return <-ch }
+}
+
+func (m model) runDownload() tea.Cmd {
+	dl := m.dl
+	dl.confirm = false
+	dl.ch = make(chan tea.Msg, 16)
+	ctx, account, containerName, files := dl.ctx, dl.it.account, dl.it.container, dl.files
+	go func() {
+		err := m.az.downloadFiles(ctx, account, containerName, files, func(done int, bytes int64) {
+			select {
+			case dl.ch <- dlProgressMsg{done: done, bytes: bytes}:
+			default:
+			}
+		})
+		dl.ch <- dlDoneMsg{err: err}
+	}()
+	return listen(dl.ch)
+}
+
+func (m model) dlStatus() string {
+	dl := m.dl
+	switch {
+	case dl.scanning:
+		return m.spinner.View() + " scanning ./" + dl.path + "… · esc cancel"
+	case dl.confirm:
+		return warnStyle.Render(fmt.Sprintf("download %d file(s), %s to ./%s ?", len(dl.files), humanSize(dl.total), dl.path)) + rightStyle.Render("  y/enter yes · n/esc no")
+	}
+	pct := 0.0
+	if dl.total > 0 {
+		pct = float64(dl.bytes) / float64(dl.total)
+	} else if len(dl.files) > 0 {
+		pct = float64(dl.done) / float64(len(dl.files))
+	}
+	return fmt.Sprintf("%s %d/%d files · %s / %s", m.bar.ViewAs(min(pct, 1)), dl.done, len(dl.files), humanSize(dl.bytes), humanSize(dl.total)) + rightStyle.Render(" · esc cancel")
 }
 
 func (m model) details(it item) tea.Cmd {
@@ -599,13 +666,56 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 	case countMsg:
 		m.counts[msg.key] = msg.text
 		return m, nil
-	case downloadedMsg:
-		m.loading = false
+	case planMsg:
+		if m.dl == nil {
+			return m, nil
+		}
 		if msg.err != nil {
+			m.dl = nil
+			if errors.Is(msg.err, context.Canceled) {
+				cmd := m.flash("download cancelled")
+				return m, cmd
+			}
 			m.err = msg.err
 			return m, nil
 		}
-		cmd := m.flash(fmt.Sprintf("downloaded %d file(s), %s → ./%s", msg.files, humanSize(msg.bytes), msg.path))
+		if len(msg.files) == 0 {
+			m.dl = nil
+			cmd := m.flash("nothing to download")
+			return m, cmd
+		}
+		m.dl.scanning = false
+		m.dl.files = msg.files
+		for _, f := range msg.files {
+			m.dl.total += f.size
+		}
+		if m.dl.it.kind == kindBlob {
+			return m, m.runDownload()
+		}
+		m.dl.confirm = true
+		return m, nil
+	case dlProgressMsg:
+		if m.dl == nil {
+			return m, nil
+		}
+		m.dl.done = max(m.dl.done, msg.done)
+		m.dl.bytes = max(m.dl.bytes, msg.bytes)
+		return m, listen(m.dl.ch)
+	case dlDoneMsg:
+		dl := m.dl
+		m.dl = nil
+		if dl == nil {
+			return m, nil
+		}
+		switch {
+		case errors.Is(msg.err, context.Canceled):
+			cmd := m.flash(fmt.Sprintf("download cancelled, %d of %d file(s) kept in ./%s", dl.done, len(dl.files), dl.path))
+			return m, cmd
+		case msg.err != nil:
+			m.err = msg.err
+			return m, nil
+		}
+		cmd := m.flash(fmt.Sprintf("downloaded %d file(s), %s → ./%s", len(dl.files), humanSize(dl.total), dl.path))
 		return m, cmd
 	case detailsMsg:
 		m.loading = false
@@ -658,6 +768,24 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
+		if m.dl != nil {
+			switch {
+			case m.dl.confirm:
+				switch msg.String() {
+				case "y", "enter":
+					return m, m.runDownload()
+				case "n", "esc":
+					m.dl.cancel()
+					m.dl = nil
+					cmd := m.flash("download cancelled")
+					return m, cmd
+				}
+				return m, nil
+			case msg.String() == "esc":
+				m.dl.cancel()
+				return m, nil
+			}
+		}
 		if len(m.stack) == 0 {
 			if msg.String() == "q" {
 				return m, tea.Quit
@@ -693,13 +821,14 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			}
 			return m, nil
 		case "d":
-			if it, ok := m.selected(); ok && !m.loading {
-				if it.kind == kindContainer || it.kind == kindFolder || it.kind == kindBlob {
-					m.loading = true
-					m.err = nil
-					m.info = ""
-					return m, m.download(it)
+			if it, ok := m.selected(); ok && (it.kind == kindContainer || it.kind == kindFolder || it.kind == kindBlob) {
+				m.err = nil
+				if m.dl != nil {
+					cmd := m.flash("a download is already running")
+					return m, cmd
 				}
+				m.info = ""
+				return m, m.startDownload(it)
 			}
 			return m, nil
 		case "esc":
@@ -814,6 +943,8 @@ func (m model) View() tea.View {
 	switch {
 	case detail != nil && detail.searching:
 		status = detail.status()
+	case m.dl != nil:
+		status = m.dlStatus()
 	case m.loading || fetching:
 		status = m.spinner.View() + " loading…"
 	case m.err != nil:

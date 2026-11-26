@@ -412,50 +412,76 @@ func localPath(containerName, blobName string) (string, error) {
 	return filepath.Join(containerName, name), nil
 }
 
-func (az *azure) download(ctx context.Context, account, containerName, prefix string, single bool) (int, int64, error) {
+type dlFile struct {
+	name string
+	size int64
+}
+
+func (az *azure) planDownload(ctx context.Context, account, containerName, prefix string, single bool) ([]dlFile, error) {
 	client, err := az.blobClient(account)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
-	names := []string{prefix}
-	if !single {
-		names = nil
-		pager := client.NewListBlobsFlatPager(containerName, &azblob.ListBlobsFlatOptions{Prefix: &prefix})
-		for pager.More() {
-			page, err := pager.NextPage(ctx)
-			if err != nil {
-				return 0, 0, err
-			}
-			for _, b := range page.Segment.BlobItems {
-				if name := deref(b.Name); !strings.HasSuffix(name, "/") {
-					names = append(names, name)
+	if single {
+		p, err := client.ServiceClient().NewContainerClient(containerName).NewBlobClient(prefix).GetProperties(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		return []dlFile{{name: prefix, size: deref(p.ContentLength)}}, nil
+	}
+	var files []dlFile
+	pager := client.NewListBlobsFlatPager(containerName, &azblob.ListBlobsFlatOptions{Prefix: &prefix})
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range page.Segment.BlobItems {
+			if name := deref(b.Name); !strings.HasSuffix(name, "/") {
+				var size int64
+				if b.Properties != nil {
+					size = deref(b.Properties.ContentLength)
 				}
+				files = append(files, dlFile{name: name, size: size})
 			}
 		}
 	}
-	var total int64
-	for i, name := range names {
-		path, err := localPath(containerName, name)
+	return files, nil
+}
+
+func (az *azure) downloadFiles(ctx context.Context, account, containerName string, files []dlFile, progress func(done int, bytes int64)) error {
+	client, err := az.blobClient(account)
+	if err != nil {
+		return err
+	}
+	var completed int64
+	for i, file := range files {
+		path, err := localPath(containerName, file.name)
 		if err != nil {
-			return i, total, err
+			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return i, total, err
+			return err
 		}
 		f, err := os.Create(path)
 		if err != nil {
-			return i, total, err
+			return err
 		}
-		n, err := client.DownloadFile(ctx, containerName, name, f, nil)
+		base := completed
+		_, err = client.DownloadFile(ctx, containerName, file.name, f, &blob.DownloadFileOptions{
+			Progress: func(n int64) { progress(i, base+n) },
+		})
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
 		if err != nil {
-			return i, total, err
+			os.Remove(path)
+			return err
 		}
-		total += n
+		completed += file.size
+		progress(i+1, completed)
 	}
-	return len(names), total, nil
+	return nil
 }
 
 func humanSize(n int64) string {
