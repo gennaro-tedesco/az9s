@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"path"
 	"strconv"
@@ -35,8 +36,8 @@ func newPager(header, content string, width, height int) *pager {
 	content = strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\t", "    ")
 	vp := viewport.New(viewport.WithWidth(width), viewport.WithHeight(height))
 	vp.SetContent(content)
-	vp.HighlightStyle = lipgloss.NewStyle().Background(lipgloss.Color("238"))
-	vp.SelectedHighlightStyle = lipgloss.NewStyle().Background(lipgloss.Color("220")).Foreground(lipgloss.Color("0"))
+	vp.HighlightStyle = lipgloss.NewStyle().Background(col(theme.Highlight))
+	vp.SelectedHighlightStyle = lipgloss.NewStyle().Background(col(theme.Selected)).Foreground(col(theme.TitleFG))
 	p := &pager{vp: vp, input: textinput.New(), header: header, gutter: lineNumbers(strings.Count(content, "\n") + 1), numbers: true}
 	p.input.Prompt = "/"
 	p.vp.LeftGutterFunc = p.gutter
@@ -182,7 +183,7 @@ func ansiMatches(raw, query string) [][]int {
 func highlight(content, filename, contentType string, width int) string {
 	mime := strings.TrimSpace(strings.Split(contentType, ";")[0])
 	if strings.EqualFold(path.Ext(filename), ".md") || strings.Contains(mime, "markdown") {
-		if r, err := glamour.NewTermRenderer(glamour.WithStandardStyle("dark"), glamour.WithWordWrap(width-10)); err == nil {
+		if r, err := glamour.NewTermRenderer(glamour.WithStandardStyle(theme.markdown), glamour.WithWordWrap(width-10)); err == nil {
 			if out, err := r.Render(content); err == nil {
 				return out
 			}
@@ -203,7 +204,7 @@ func highlight(content, filename, contentType string, width int) string {
 		return content
 	}
 	var b strings.Builder
-	if err := formatters.Get("terminal16m").Format(&b, styles.Get("monokai"), tokens); err != nil {
+	if err := formatters.Get(cmp.Or(theme.formatter, "terminal16m")).Format(&b, styles.Get(theme.syntax), tokens); err != nil {
 		return content
 	}
 	return b.String()

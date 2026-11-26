@@ -300,11 +300,16 @@ func (m *model) flash(text string) tea.Cmd {
 }
 
 func newModel(az *azure) model {
-	return model{az: az, spinner: spinner.New(), bar: progress.New(progress.WithWidth(24)), counts: map[string]string{}, revealed: map[string]string{}, loading: true}
+	sp := spinner.New(spinner.WithStyle(lipgloss.NewStyle().Foreground(col(theme.Accent))))
+	bar := progress.New(progress.WithWidth(24), progress.WithColors(col(theme.AccentDim), col(theme.Accent)))
+	return model{az: az, spinner: sp, bar: bar, counts: map[string]string{}, revealed: map[string]string{}, loading: true}
 }
 
 func (m model) newList(items []list.Item, title string, help ...key.Binding) list.Model {
-	l := list.New(items, delegate{DefaultDelegate: list.NewDefaultDelegate(), counts: m.counts, revealed: m.revealed}, m.width, m.listHeight())
+	d := list.NewDefaultDelegate()
+	l := list.New(items, d, m.width, m.listHeight())
+	styleList(&l, &d)
+	l.SetDelegate(delegate{DefaultDelegate: d, counts: m.counts, revealed: m.revealed})
 	l.Title = title
 	l.Filter = fuzzyFilter
 	l.AdditionalShortHelpKeys = func() []key.Binding { return help }
