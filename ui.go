@@ -232,11 +232,10 @@ var (
 	refreshKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh"))
 	revealKey   = key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "reveal"))
 	copyValKey  = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy value"))
-	deadKey     = key.NewBinding(key.WithKeys("D"), key.WithHelp("D", "peek dead-letters"))
 	resHelp     = []key.Binding{typeKey, infoKey, openKey, copyKey, refreshKey}
 	secretHelp  = []key.Binding{revealKey, copyValKey, openKey}
 	chartKey    = key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "chart"))
-	sbHelp      = []key.Binding{chartKey, deadKey, openKey}
+	sbHelp      = []key.Binding{chartKey, openKey}
 	portalHelp  = []key.Binding{openKey}
 )
 
@@ -336,16 +335,6 @@ func (m model) secret(it item, action string) tea.Cmd {
 		value, err := m.az.secretValue(context.Background(), it.account, it.title)
 		return secretMsg{res: it, value: value, action: action, err: err}
 	}
-}
-
-func (m model) peek(it item, deadLetter bool) tea.Cmd {
-	title, crumb := it.title+" · peek", it.title
-	if deadLetter {
-		title, crumb = it.title+" · peek dead-letters", it.title+" (DLQ)"
-	}
-	return load(title, crumb, portalHelp, func(ctx context.Context) ([]list.Item, error) {
-		return m.az.peek(ctx, it, deadLetter)
-	})
 }
 
 func (m model) loadAll(refresh bool) tea.Cmd {
@@ -554,9 +543,7 @@ func (m model) open(it item) tea.Cmd {
 			return m.az.sbSubscriptions(ctx, it.id, it.container)
 		})
 	case kindQueue, kindSBSubscription:
-		return m.peek(it, false)
-	case kindMessage:
-		return showText(it, it.title, "message", it.value, "message.json")
+		return m.loadChart(newChartView(it), true)
 	case kindWebApp:
 		return load(it.title+" · slots", it.title, portalHelp, func(ctx context.Context) ([]list.Item, error) {
 			return m.az.slots(ctx, it.id)
@@ -934,6 +921,22 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		if top.detail != nil && top.detail.searching {
 			return m, top.detail.update(msg)
 		}
+		if cv := top.chart; cv != nil && cv.picking {
+			switch msg.String() {
+			case "up", "k":
+				cv.cursor = max(cv.cursor-1, 0)
+			case "down", "j":
+				cv.cursor = min(cv.cursor+1, len(chartRanges)-1)
+			case "esc", "t", "q":
+				cv.picking = false
+			case "enter":
+				cv.picking = false
+				cv.rangeIdx, cv.offset = cv.cursor, 0
+				m.loading, m.err = true, nil
+				return m, m.loadChart(cv, false)
+			}
+			return m, nil
+		}
 		switch msg.String() {
 		case "q":
 			return m, tea.Quit
@@ -995,18 +998,27 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if top.chart != nil {
-			switch k := msg.String(); k {
-			case "1", "2", "3", "r":
-				if m.loading {
-					return m, nil
+		if cv := top.chart; cv != nil && !m.loading {
+			switch msg.String() {
+			case "t":
+				cv.picking, cv.cursor = true, cv.rangeIdx
+			case "left", "h":
+				if cv.pan(-1) {
+					m.loading, m.err = true, nil
+					return m, m.loadChart(cv, false)
 				}
-				if k != "r" {
-					top.chart.rangeIdx = int(k[0] - '1')
+			case "right", "l":
+				if cv.pan(1) {
+					m.loading, m.err = true, nil
+					return m, m.loadChart(cv, false)
 				}
+			case "r":
 				m.loading, m.err = true, nil
-				return m, m.loadChart(top.chart, false)
+				return m, m.loadChart(cv, false)
 			}
+			return m, nil
+		}
+		if top.chart != nil {
 			return m, nil
 		}
 		if top.detail != nil {
@@ -1032,12 +1044,6 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				m.loading = true
 				m.err, m.info = nil, ""
 				return m, m.loadChart(newChartView(it), true)
-			}
-		case "D":
-			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && (it.kind == kindQueue || it.kind == kindSBSubscription) {
-				m.loading = true
-				m.err, m.info = nil, ""
-				return m, m.peek(it, true)
 			}
 		case "p":
 			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && it.kind == kindBlob {
@@ -1116,7 +1122,7 @@ func (m model) View() tea.View {
 	fetching := false
 	loadingMore := ""
 	var detail *pager
-	chart := false
+	var chart *chartView
 	if len(m.stack) > 0 {
 		top := m.stack[len(m.stack)-1]
 		switch {
@@ -1124,8 +1130,11 @@ func (m model) View() tea.View {
 			detail = top.detail
 			content = detail.view(top.title)
 		case top.chart != nil:
-			chart = true
+			chart = top.chart
 			content = top.chart.view(m.width, m.listHeight())
+			if top.chart.picking {
+				content = top.chart.picker(m.width, m.listHeight())
+			}
 		default:
 			content = top.list.View()
 			fetching = top.src != nil && top.src.fetching
@@ -1150,8 +1159,10 @@ func (m model) View() tea.View {
 		status = infoStyle.Render(m.info)
 	case detail != nil:
 		status = detail.status()
-	case chart:
-		status = rightStyle.Render("1 hour · 2 day · 3 week · r refresh · o portal · esc back")
+	case chart != nil && chart.picking:
+		status = rightStyle.Render("↑/↓ choose · enter apply · esc close")
+	case chart != nil:
+		status = rightStyle.Render("t time range · ←/→ earlier/later · r refresh · o portal · esc back")
 	}
 	v := tea.NewView(m.breadcrumb() + "\n" + content + "\n" + ansi.Truncate(status, m.width, "…"))
 	v.AltScreen = true

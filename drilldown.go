@@ -3,36 +3,29 @@ package main
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"charm.land/bubbles/v2/list"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
-	"github.com/Azure/azure-sdk-for-go/sdk/messaging/azservicebus"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/appservice/armappservice/v4"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/servicebus/armservicebus"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 )
 
 const (
-	iconSecret       = ""
-	iconQueue        = ""
-	iconTopic        = ""
-	iconSBSub        = ""
-	iconMessage      = ""
-	iconSlot         = ""
-	iconSetting      = ""
-	peekLimit        = 50
-	peekTimeout      = 30 * time.Second
-	maskedValue      = "••••••••"
-	timeLayout       = "2006-01-02 15:04"
-	productionSlot   = "production"
-	serviceBusSuffix = ".servicebus.windows.net"
+	iconSecret     = ""
+	iconQueue      = ""
+	iconTopic      = ""
+	iconSBSub      = ""
+	iconSlot       = ""
+	iconSetting    = ""
+	maskedValue    = "••••••••"
+	timeLayout     = "2006-01-02 15:04"
+	productionSlot = "production"
 )
 
 func (az *azure) vaultClient(vault string) (*azsecrets.Client, error) {
@@ -175,69 +168,6 @@ func (az *azure) sbSubscriptions(ctx context.Context, namespaceID, topic string)
 		}
 	}
 	return sortItems(items), nil
-}
-
-func (az *azure) peek(ctx context.Context, entity item, deadLetter bool) ([]list.Item, error) {
-	ctx, cancel := context.WithTimeout(ctx, peekTimeout)
-	defer cancel()
-	client, err := azservicebus.NewClient(entity.account+serviceBusSuffix, az.cred, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer client.Close(ctx)
-	opts := &azservicebus.ReceiverOptions{}
-	if deadLetter {
-		opts.SubQueue = azservicebus.SubQueueDeadLetter
-	}
-	var receiver *azservicebus.Receiver
-	if entity.kind == kindSBSubscription {
-		receiver, err = client.NewReceiverForSubscription(entity.container, entity.prefix, opts)
-	} else {
-		receiver, err = client.NewReceiverForQueue(entity.container, opts)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer receiver.Close(ctx)
-	msgs, err := receiver.PeekMessages(ctx, peekLimit, nil)
-	if err != nil {
-		return nil, err
-	}
-	var items []list.Item
-	for _, msg := range msgs {
-		title := fmt.Sprintf("#%d %s", deref(msg.SequenceNumber), cmp.Or(deref(msg.Subject), msg.MessageID))
-		preview := strings.Join(strings.Fields(string(msg.Body)), " ")
-		desc := ""
-		if msg.EnqueuedTime != nil {
-			desc = msg.EnqueuedTime.Format(timeLayout) + " · "
-		}
-		desc += preview
-		items = append(items, item{kind: kindMessage, icon: iconMessage, title: title, desc: desc, id: entity.id, value: messageJSON(msg)})
-	}
-	return items, nil
-}
-
-func messageJSON(msg *azservicebus.ReceivedMessage) string {
-	var body any = string(msg.Body)
-	if json.Valid(msg.Body) {
-		body = json.RawMessage(msg.Body)
-	}
-	out, err := json.MarshalIndent(map[string]any{
-		"sequenceNumber":        msg.SequenceNumber,
-		"messageId":             msg.MessageID,
-		"subject":               msg.Subject,
-		"contentType":           msg.ContentType,
-		"correlationId":         msg.CorrelationID,
-		"enqueuedTime":          msg.EnqueuedTime,
-		"deliveryCount":         msg.DeliveryCount,
-		"deadLetterReason":      msg.DeadLetterReason,
-		"applicationProperties": msg.ApplicationProperties,
-		"body":                  body,
-	}, "", "  ")
-	if err != nil {
-		return string(msg.Body)
-	}
-	return string(out)
 }
 
 func (az *azure) slots(ctx context.Context, siteID string) ([]list.Item, error) {

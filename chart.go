@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -29,10 +30,25 @@ type chartRange struct {
 	layout   string
 }
 
+const (
+	day              = 24 * time.Hour
+	metricsRetention = 93 * day
+	maxQuerySpan     = 30 * day
+	defaultRange     = 5
+)
+
 var chartRanges = []chartRange{
+	{label: "last 30 minutes", span: 30 * time.Minute, interval: "PT1M", layout: "15:04"},
 	{label: "last hour", span: time.Hour, interval: "PT1M", layout: "15:04"},
-	{label: "last 24 hours", span: 24 * time.Hour, interval: "PT15M", layout: "15:04"},
-	{label: "last 7 days", span: 7 * 24 * time.Hour, interval: "PT1H", layout: "01/02"},
+	{label: "last 3 hours", span: 3 * time.Hour, interval: "PT5M", layout: "15:04"},
+	{label: "last 6 hours", span: 6 * time.Hour, interval: "PT5M", layout: "15:04"},
+	{label: "last 12 hours", span: 12 * time.Hour, interval: "PT15M", layout: "15:04"},
+	{label: "last 24 hours", span: day, interval: "PT15M", layout: "15:04"},
+	{label: "last 3 days", span: 3 * day, interval: "PT1H", layout: "01/02 15h"},
+	{label: "last 7 days", span: 7 * day, interval: "PT1H", layout: "01/02"},
+	{label: "last 14 days", span: 14 * day, interval: "PT6H", layout: "01/02"},
+	{label: "last 30 days", span: 30 * day, interval: "PT6H", layout: "01/02"},
+	{label: "last 90 days", span: 90 * day, interval: "P1D", layout: "01/02"},
 }
 
 type metricSeries map[string][]tslc.TimePoint
@@ -42,8 +58,42 @@ type chartView struct {
 	entity   string
 	note     string
 	rangeIdx int
+	offset   time.Duration
+	picking  bool
+	cursor   int
 	from, to time.Time
 	data     metricSeries
+}
+
+func (cv *chartView) pan(direction int) bool {
+	r := chartRanges[cv.rangeIdx]
+	offset := cv.offset - time.Duration(direction)*r.span/2
+	offset = min(max(offset, 0), metricsRetention-r.span)
+	changed := offset != cv.offset
+	cv.offset = offset
+	return changed
+}
+
+func (cv *chartView) picker(width, height int) string {
+	var rows []string
+	for i, r := range chartRanges {
+		marker := "  "
+		if i == cv.cursor {
+			marker = "▸ "
+		}
+		label := r.label
+		if i == cv.rangeIdx {
+			label += " ●"
+		}
+		style := lipgloss.NewStyle().Foreground(col(theme.Text))
+		if i == cv.cursor {
+			style = lipgloss.NewStyle().Foreground(col(theme.Accent)).Bold(true)
+		}
+		rows = append(rows, style.Render(marker+label))
+	}
+	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(col(theme.Accent)).Padding(0, 1).
+		Render(titleStyle.Render("Time range") + "\n\n" + strings.Join(rows, "\n"))
+	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
 }
 
 type chartMsg struct {
@@ -64,44 +114,58 @@ func (az *azure) sbMetrics(ctx context.Context, namespaceID, entity string, r ch
 	if err != nil {
 		return nil, err
 	}
-	opts := &armmonitor.MetricsClientListOptions{
-		Timespan:        to.Ptr(start.UTC().Format(time.RFC3339) + "/" + end.UTC().Format(time.RFC3339)),
-		Interval:        to.Ptr(r.interval),
-		Metricnames:     to.Ptr(strings.Join([]string{metricActive, metricDead, metricIncoming, metricOutgoing}, ",")),
-		Aggregation:     to.Ptr("Average,Total"),
-		Metricnamespace: to.Ptr("Microsoft.ServiceBus/namespaces"),
-	}
-	if entity != "" {
-		opts.Filter = to.Ptr(fmt.Sprintf("EntityName eq '%s'", entity))
-	}
-	resp, err := client.List(ctx, namespaceID, opts)
-	if err != nil {
-		return nil, err
-	}
-	data := metricSeries{}
-	for _, metric := range resp.Value {
-		if metric.Name == nil {
-			continue
+	merged := map[string]map[time.Time]float64{}
+	for from := start; from.Before(end); {
+		until := from.Add(maxQuerySpan)
+		if until.After(end) {
+			until = end
 		}
-		name := deref(metric.Name.Value)
-		sums := map[time.Time]float64{}
-		for _, ts := range metric.Timeseries {
-			for _, v := range ts.Data {
-				if v.TimeStamp == nil {
-					continue
-				}
-				switch name {
-				case metricActive, metricDead:
-					if v.Average != nil {
-						sums[*v.TimeStamp] += *v.Average
+		opts := &armmonitor.MetricsClientListOptions{
+			Timespan:        to.Ptr(from.UTC().Format(time.RFC3339) + "/" + until.UTC().Format(time.RFC3339)),
+			Interval:        to.Ptr(r.interval),
+			Metricnames:     to.Ptr(strings.Join([]string{metricActive, metricDead, metricIncoming, metricOutgoing}, ",")),
+			Aggregation:     to.Ptr("Average,Total"),
+			Metricnamespace: to.Ptr("Microsoft.ServiceBus/namespaces"),
+		}
+		if entity != "" {
+			opts.Filter = to.Ptr(fmt.Sprintf("EntityName eq '%s'", entity))
+		}
+		resp, err := client.List(ctx, namespaceID, opts)
+		if err != nil {
+			return nil, err
+		}
+		for _, metric := range resp.Value {
+			if metric.Name == nil {
+				continue
+			}
+			name := deref(metric.Name.Value)
+			sums := map[time.Time]float64{}
+			for _, ts := range metric.Timeseries {
+				for _, v := range ts.Data {
+					if v.TimeStamp == nil {
+						continue
 					}
-				default:
-					sums[*v.TimeStamp] += deref(v.Total)
+					switch name {
+					case metricActive, metricDead:
+						if v.Average != nil {
+							sums[*v.TimeStamp] += *v.Average
+						}
+					default:
+						sums[*v.TimeStamp] += deref(v.Total)
+					}
 				}
 			}
+			if merged[name] == nil {
+				merged[name] = map[time.Time]float64{}
+			}
+			maps.Copy(merged[name], sums)
 		}
-		points := make([]tslc.TimePoint, 0, len(sums))
-		for t, v := range sums {
+		from = until
+	}
+	data := metricSeries{}
+	for name, values := range merged {
+		points := make([]tslc.TimePoint, 0, len(values))
+		for t, v := range values {
 			points = append(points, tslc.TimePoint{Time: t, Value: v})
 		}
 		slices.SortFunc(points, func(a, b tslc.TimePoint) int { return a.Time.Compare(b.Time) })
@@ -112,17 +176,17 @@ func (az *azure) sbMetrics(ctx context.Context, namespaceID, entity string, r ch
 
 func (m model) loadChart(cv *chartView, push bool) tea.Cmd {
 	r := chartRanges[cv.rangeIdx]
-	now := time.Now().Truncate(time.Minute)
-	from := now.Add(-r.span)
+	end := time.Now().Truncate(time.Minute).Add(-cv.offset)
+	from := end.Add(-r.span)
 	namespaceID, entity := cv.target.id, cv.entity
 	return func() tea.Msg {
-		data, err := m.az.sbMetrics(context.Background(), namespaceID, entity, r, from, now)
-		return chartMsg{cv: cv, data: data, from: from, to: now, push: push, err: err}
+		data, err := m.az.sbMetrics(context.Background(), namespaceID, entity, r, from, end)
+		return chartMsg{cv: cv, data: data, from: from, to: end, push: push, err: err}
 	}
 }
 
 func newChartView(it item) *chartView {
-	cv := &chartView{target: it, rangeIdx: 1}
+	cv := &chartView{target: it, rangeIdx: defaultRange}
 	switch it.kind {
 	case kindQueue, kindTopic:
 		cv.entity = it.container
@@ -138,7 +202,10 @@ func (cv *chartView) title() string {
 	if cv.target.kind == kindServiceBus {
 		name += " (whole namespace)"
 	}
-	return name + " · " + chartRanges[cv.rangeIdx].label
+	if cv.offset == 0 || cv.from.IsZero() {
+		return name + " · " + chartRanges[cv.rangeIdx].label
+	}
+	return name + " · " + cv.from.Local().Format("01/02 15:04") + " – " + cv.to.Local().Format("01/02 15:04")
 }
 
 func last(points []tslc.TimePoint) float64 {

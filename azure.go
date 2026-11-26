@@ -24,7 +24,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
-	"github.com/Azure/azure-sdk-for-go/sdk/messaging/azservicebus"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resourcegraph/armresourcegraph"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
@@ -51,7 +50,6 @@ const (
 	kindQueue
 	kindTopic
 	kindSBSubscription
-	kindMessage
 	kindSlot
 	kindSetting
 )
@@ -542,13 +540,6 @@ func shortError(err error) string {
 			return fmt.Sprintf("%s (%d %s)", hint, re.StatusCode, re.ErrorCode)
 		}
 		return fmt.Sprintf("%d %s", re.StatusCode, re.ErrorCode)
-	}
-	var sbErr *azservicebus.Error
-	if errors.As(err, &sbErr) && sbErr.Code == azservicebus.CodeUnauthorizedAccess {
-		return "no message access, needs the 'Azure Service Bus Data Receiver' role"
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "timed out, the resource may only be reachable through a private network or VPN"
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
