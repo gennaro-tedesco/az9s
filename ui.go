@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -12,12 +13,12 @@ import (
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/list"
 	"charm.land/bubbles/v2/spinner"
-	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/pkg/browser"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -41,7 +42,6 @@ type source struct {
 	etag      string
 	access    string
 	prefix    string
-	search    string
 	marker    *string
 	done      bool
 	fetching  bool
@@ -87,11 +87,71 @@ type clearInfoMsg struct {
 }
 
 type level struct {
-	list   list.Model
-	src    *source
-	title  string
-	detail *viewport.Model
-	res    item
+	list    list.Model
+	src     *source
+	title   string
+	crumb   string
+	restore string
+	detail  *viewport.Model
+	res     item
+}
+
+func (i item) key() string {
+	return fmt.Sprint(i.kind, "|", i.id, "|", i.subscription, "|", i.account, "|", i.container, "|", i.prefix, "|", i.typ, "|", i.title)
+}
+
+func selectedKey(l list.Model) string {
+	if it, ok := l.SelectedItem().(item); ok {
+		return it.key()
+	}
+	return ""
+}
+
+func selectKey(l *list.Model, key string) bool {
+	for i, li := range l.VisibleItems() {
+		if it, ok := li.(item); ok && it.key() == key {
+			l.Select(i)
+			return true
+		}
+	}
+	return false
+}
+
+func fuzzyFilter(term string, targets []string) []list.Rank {
+	words := strings.Fields(term)
+	if len(words) <= 1 {
+		return list.DefaultFilter(strings.TrimSpace(term), targets)
+	}
+	ranks := list.DefaultFilter(words[0], targets)
+	for _, w := range words[1:] {
+		matches := map[int][]int{}
+		for _, r := range list.DefaultFilter(w, targets) {
+			matches[r.Index] = r.MatchedIndexes
+		}
+		kept := ranks[:0]
+		for _, r := range ranks {
+			if mi, ok := matches[r.Index]; ok {
+				r.MatchedIndexes = append(r.MatchedIndexes, mi...)
+				kept = append(kept, r)
+			}
+		}
+		ranks = kept
+	}
+	for i := range ranks {
+		slices.Sort(ranks[i].MatchedIndexes)
+		ranks[i].MatchedIndexes = slices.Compact(ranks[i].MatchedIndexes)
+	}
+	return ranks
+}
+
+func crumbFor(src *source) string {
+	switch {
+	case src.container == "":
+		return src.account
+	case src.prefix == "":
+		return src.container
+	}
+	return path.Base(src.prefix) + "/"
 }
 
 var (
@@ -99,9 +159,9 @@ var (
 	infoStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
 	rightStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	titleStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Padding(0, 1)
+	crumbStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Padding(0, 1)
 	typeKey     = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "filter type"))
 	downloadKey = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download"))
-	searchKey   = key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "prefix search"))
 	infoKey     = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "details"))
 	openKey     = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "portal"))
 	copyKey     = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy"))
@@ -144,8 +204,6 @@ type model struct {
 	subscriptionName string
 	typeFilter       string
 	spinner          spinner.Model
-	input            textinput.Model
-	searching        bool
 	loading          bool
 	err              error
 	info             string
@@ -162,14 +220,13 @@ func (m *model) flash(text string) tea.Cmd {
 }
 
 func newModel(az *azure) model {
-	input := textinput.New()
-	input.Prompt = "prefix: "
-	return model{az: az, spinner: spinner.New(), input: input, counts: map[string]string{}, loading: true}
+	return model{az: az, spinner: spinner.New(), counts: map[string]string{}, loading: true}
 }
 
 func (m model) newList(items []list.Item, title string, help ...key.Binding) list.Model {
 	l := list.New(items, delegate{DefaultDelegate: list.NewDefaultDelegate(), counts: m.counts}, m.width, m.listHeight())
 	l.Title = title
+	l.Filter = fuzzyFilter
 	l.AdditionalShortHelpKeys = func() []key.Binding { return help }
 	return l
 }
@@ -183,23 +240,31 @@ func load(title string, fetch func(context.Context) ([]list.Item, error)) tea.Cm
 
 func (m model) loadAll(refresh bool) tea.Cmd {
 	return func() tea.Msg {
-		ctx := context.Background()
-		subs, err := m.az.subscriptions(ctx)
-		if err != nil {
+		var subs []list.Item
+		var resources map[string][]list.Item
+		g, ctx := errgroup.WithContext(context.Background())
+		g.Go(func() (err error) {
+			subs, err = m.az.subscriptions(ctx)
+			return err
+		})
+		g.Go(func() (err error) {
+			resources, err = m.az.allResources(ctx)
+			return err
+		})
+		if err := g.Wait(); err != nil {
 			return loadedMsg{err: err, refresh: refresh}
 		}
-		resources, err := m.az.allResources(ctx)
-		return loadedMsg{title: "Subscriptions", items: subs, resources: resources, refresh: refresh, err: err}
+		return loadedMsg{title: "Subscriptions", items: subs, resources: resources, refresh: refresh}
 	}
 }
 
 func (m model) fetch(src *source, title string, push, reset bool) tea.Cmd {
 	src.fetching = true
 	gen, marker := src.gen, src.marker
-	account, accountID, containerName, prefix, search := src.account, src.accountID, src.container, src.prefix, src.search
+	account, accountID, containerName, prefix := src.account, src.accountID, src.container, src.prefix
 	etag, access := src.etag, src.access
 	return func() tea.Msg {
-		items, next, err := m.az.page(context.Background(), account, containerName, prefix, search, marker)
+		items, next, err := m.az.page(context.Background(), account, containerName, prefix, marker)
 		for i := range items {
 			it := items[i].(item)
 			it.id = accountID
@@ -299,15 +364,11 @@ func (m model) open(it item) tea.Cmd {
 	return nil
 }
 
-func (m model) search(lv *level, text string) tea.Cmd {
-	lv.src.search = text
+func (m model) reload(lv *level) tea.Cmd {
+	lv.restore = selectedKey(lv.list)
 	lv.src.gen++
 	lv.src.marker = nil
 	lv.src.done = false
-	lv.list.Title = lv.title
-	if text != "" {
-		lv.list.Title += " · prefix: " + text
-	}
 	return m.fetch(lv.src, lv.title, false, true)
 }
 
@@ -334,8 +395,24 @@ func (m model) applyTypeFilter(typ string) (model, tea.Cmd) {
 	m.typeFilter = typ
 	view := &m.stack[len(m.stack)-1].list
 	view.Title = m.resourcesTitle()
-	view.ResetSelected()
-	return m, view.SetItems(m.resourcesFor(m.subscription, typ))
+	current := selectedKey(*view)
+	cmd := view.SetItems(m.resourcesFor(m.subscription, typ))
+	if !selectKey(view, current) {
+		view.ResetSelected()
+	}
+	return m, cmd
+}
+
+func (m model) breadcrumb() string {
+	crumbs := make([]string, 0, len(m.stack))
+	for _, lv := range m.stack {
+		crumbs = append(crumbs, lv.crumb)
+	}
+	text := strings.Join(crumbs, " › ")
+	if over := lipgloss.Width(text) - (m.width - 2); over > 0 {
+		text = "…" + ansi.TruncateLeft(text, over+1, "")
+	}
+	return crumbStyle.Render(text)
 }
 
 func (m model) selected() (item, bool) {
@@ -359,7 +436,7 @@ func (m model) copyTarget(it item) string {
 }
 
 func (m model) listHeight() int {
-	return m.height - 1
+	return m.height - 2
 }
 
 func (m model) after() tea.Cmd {
@@ -371,7 +448,7 @@ func (m model) after() tea.Cmd {
 		return nil
 	}
 	var cmds []tea.Cmd
-	if src := top.src; src != nil && !src.done && !src.fetching && len(top.list.Items())-top.list.Index() <= prefetchThreshold {
+	if src := top.src; src != nil && !src.done && !src.fetching && (top.list.FilterState() != list.Unfiltered || len(top.list.Items())-top.list.Index() <= prefetchThreshold) {
 		cmds = append(cmds, m.fetch(src, top.title, false, false))
 	}
 	visible := top.list.VisibleItems()
@@ -421,16 +498,22 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			}
 			subs := m.subscriptionItems(msg.items)
 			if msg.refresh {
-				cmds := []tea.Cmd{m.flash("refreshed"), m.stack[0].list.SetItems(subs)}
-				if len(m.stack) > 1 && m.stack[1].src == nil && m.stack[1].detail == nil {
-					cmds = append(cmds, m.stack[1].list.SetItems(m.resourcesFor(m.subscription, m.typeFilter)))
+				cmds := []tea.Cmd{m.flash("refreshed")}
+				for i, items := range [][]list.Item{subs, m.resourcesFor(m.subscription, m.typeFilter)} {
+					if i >= len(m.stack) || m.stack[i].src != nil || m.stack[i].detail != nil {
+						break
+					}
+					l := &m.stack[i].list
+					current := selectedKey(*l)
+					cmds = append(cmds, l.SetItems(items))
+					selectKey(l, current)
 				}
 				return m, tea.Batch(cmds...)
 			}
-			m.stack = append(m.stack, level{list: m.newList(subs, msg.title, refreshKey, openKey, copyKey), title: msg.title})
+			m.stack = append(m.stack, level{list: m.newList(subs, msg.title, refreshKey, openKey, copyKey), title: msg.title, crumb: msg.title})
 			return m, nil
 		}
-		m.stack = append(m.stack, level{list: m.newList(msg.items, msg.title, typeKey, infoKey, openKey, copyKey, refreshKey), title: msg.title})
+		m.stack = append(m.stack, level{list: m.newList(msg.items, msg.title, typeKey, infoKey, openKey, copyKey, refreshKey), title: msg.title, crumb: msg.title})
 		return m, nil
 	case pageMsg:
 		if msg.gen != msg.src.gen {
@@ -448,16 +531,18 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		msg.src.marker = msg.next
 		msg.src.done = msg.next == nil
 		if msg.push {
-			l := m.newList(msg.items, msg.title, searchKey, downloadKey, openKey, copyKey, refreshKey)
-			l.SetFilteringEnabled(false)
-			m.stack = append(m.stack, level{list: l, src: msg.src, title: msg.title})
+			l := m.newList(msg.items, msg.title, downloadKey, openKey, copyKey, refreshKey)
+			m.stack = append(m.stack, level{list: l, src: msg.src, title: msg.title, crumb: crumbFor(msg.src)})
 			return m, nil
 		}
 		for i := range m.stack {
 			if lv := &m.stack[i]; lv.src == msg.src {
 				if msg.reset {
-					lv.list.ResetSelected()
-					return m, lv.list.SetItems(msg.items)
+					cmd := lv.list.SetItems(msg.items)
+					if !selectKey(&lv.list, lv.restore) {
+						lv.list.ResetSelected()
+					}
+					return m, cmd
 				}
 				return m, lv.list.SetItems(append(slices.Clone(lv.list.Items()), msg.items...))
 			}
@@ -482,7 +567,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		}
 		vp := viewport.New(viewport.WithWidth(m.width), viewport.WithHeight(m.listHeight()-2))
 		vp.SetContent(msg.content)
-		m.stack = append(m.stack, level{title: msg.res.title, detail: &vp, res: msg.res})
+		m.stack = append(m.stack, level{title: msg.res.title, crumb: msg.res.title, detail: &vp, res: msg.res})
 		return m, nil
 	case statusMsg:
 		m.err = msg.err
@@ -503,22 +588,6 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
-		}
-		if m.searching {
-			switch msg.String() {
-			case "enter":
-				m.searching = false
-				m.input.Blur()
-				m.err = nil
-				return m, m.search(&m.stack[len(m.stack)-1], m.input.Value())
-			case "esc":
-				m.searching = false
-				m.input.Blur()
-				return m, nil
-			}
-			var cmd tea.Cmd
-			m.input, cmd = m.input.Update(msg)
-			return m, cmd
 		}
 		if len(m.stack) == 0 {
 			if msg.String() == "q" {
@@ -552,9 +621,12 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			}
 			return m, nil
 		case "esc":
-			if top.src != nil && top.src.search != "" {
-				m.err = nil
-				return m, m.search(top, "")
+			if top.detail == nil && top.list.FilterState() == list.FilterApplied {
+				current := selectedKey(top.list)
+				var cmd tea.Cmd
+				top.list, cmd = top.list.Update(msg)
+				selectKey(&top.list, current)
+				return m, cmd
 			}
 			if (top.detail != nil || top.list.FilterState() == list.Unfiltered) && len(m.stack) > 1 {
 				m.stack = m.stack[:len(m.stack)-1]
@@ -568,13 +640,6 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			return m, cmd
 		}
 		switch msg.String() {
-		case "/":
-			if top.src != nil {
-				m.searching = true
-				m.input.SetValue(top.src.search)
-				m.input.CursorEnd()
-				return m, m.input.Focus()
-			}
 		case "r":
 			if m.loading {
 				return m, nil
@@ -582,7 +647,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			m.err, m.info = nil, ""
 			if top.src != nil {
 				clear(m.counts)
-				return m, m.search(top, top.src.search)
+				return m, m.reload(top)
 			}
 			if len(m.stack) <= 2 {
 				m.loading = true
@@ -590,7 +655,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			}
 		case "t":
 			if len(m.stack) == 2 && !m.loading {
-				m.stack = append(m.stack, level{list: m.newList(m.typeChoices(), "Filter "+m.subscriptionName+" by type")})
+				m.stack = append(m.stack, level{list: m.newList(m.typeChoices(), "Filter "+m.subscriptionName+" by type"), crumb: "type filter"})
 				return m, nil
 			}
 		case "i":
@@ -661,8 +726,6 @@ func (m model) View() tea.View {
 	}
 	status := ""
 	switch {
-	case m.searching:
-		status = m.input.View()
 	case m.loading || fetching:
 		status = m.spinner.View() + " loading…"
 	case m.err != nil:
@@ -672,7 +735,7 @@ func (m model) View() tea.View {
 	case detail:
 		status = rightStyle.Render("↑/↓ scroll · o portal · y copy id · esc back · q quit")
 	}
-	v := tea.NewView(content + "\n" + ansi.Truncate(status, m.width, "…"))
+	v := tea.NewView(m.breadcrumb() + "\n" + content + "\n" + ansi.Truncate(status, m.width, "…"))
 	v.AltScreen = true
 	return v
 }

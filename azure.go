@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resourcegraph/armresourcegraph"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -254,13 +256,13 @@ func nextMarker(marker *string) *string {
 	return marker
 }
 
-func (az *azure) page(ctx context.Context, account, containerName, prefix, search string, marker *string) ([]list.Item, *string, error) {
+func (az *azure) page(ctx context.Context, account, containerName, prefix string, marker *string) ([]list.Item, *string, error) {
 	client, err := az.blobClient(account)
 	if err != nil {
 		return nil, nil, err
 	}
 	if containerName == "" {
-		page, err := client.NewListContainersPager(&azblob.ListContainersOptions{Prefix: &search, Marker: marker}).NextPage(ctx)
+		page, err := client.NewListContainersPager(&azblob.ListContainersOptions{Marker: marker}).NextPage(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -281,8 +283,7 @@ func (az *azure) page(ctx context.Context, account, containerName, prefix, searc
 		}
 		return items, nextMarker(page.NextMarker), nil
 	}
-	full := prefix + search
-	page, err := client.ServiceClient().NewContainerClient(containerName).NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{Prefix: &full, Marker: marker}).NextPage(ctx)
+	page, err := client.ServiceClient().NewContainerClient(containerName).NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{Prefix: &prefix, Marker: marker}).NextPage(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -390,10 +391,35 @@ func humanSize(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
+var errorHints = map[string]string{
+	"AuthorizationPermissionMismatch": "no data access, needs the 'Storage Blob Data Reader' role",
+	"AuthorizationFailure":            "blocked by the storage account's network rules, connect to the VPN or ask for access",
+	"AuthorizationFailed":             "your Azure role doesn't allow this action",
+	"Forbidden":                       "access denied",
+	"ContainerNotFound":               "container no longer exists, press r to refresh",
+	"BlobNotFound":                    "blob no longer exists, press r to refresh",
+	"ResourceNotFound":                "resource no longer exists, press r to refresh",
+}
+
 func shortError(err error) string {
 	var re *azcore.ResponseError
 	if errors.As(err, &re) {
+		if hint, ok := errorHints[re.ErrorCode]; ok {
+			return fmt.Sprintf("%s (%d %s)", hint, re.StatusCode, re.ErrorCode)
+		}
 		return fmt.Sprintf("%d %s", re.StatusCode, re.ErrorCode)
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return fmt.Sprintf("can't resolve %s, private endpoint? connect to the VPN", dnsErr.Name)
+	}
+	var authErr *azidentity.AuthenticationFailedError
+	if errors.As(err, &authErr) || strings.Contains(err.Error(), "DefaultAzureCredential") {
+		return "not logged in to Azure, run 'az login' and restart"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "network timeout, check your connection or VPN"
 	}
 	msg, _, _ := strings.Cut(err.Error(), "\n")
 	return msg
