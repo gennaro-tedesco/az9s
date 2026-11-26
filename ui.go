@@ -199,6 +199,12 @@ func fuzzyFilter(term string, targets []string) []list.Rank {
 	return ranks
 }
 
+func setItemsNow(l *list.Model, items []list.Item) {
+	if cmd := l.SetItems(items); cmd != nil {
+		*l, _ = l.Update(cmd())
+	}
+}
+
 func crumbFor(src *source) string {
 	switch {
 	case src.container == "":
@@ -758,14 +764,16 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		}
 		for i := range m.stack {
 			if lv := &m.stack[i]; lv.src == msg.src {
+				current := selectedKey(lv.list)
+				items := append(slices.Clone(lv.list.Items()), msg.items...)
 				if msg.reset {
-					cmd := lv.list.SetItems(msg.items)
-					if !selectKey(&lv.list, lv.restore) {
-						lv.list.ResetSelected()
-					}
-					return m, cmd
+					current, items = lv.restore, msg.items
 				}
-				return m, lv.list.SetItems(append(slices.Clone(lv.list.Items()), msg.items...))
+				setItemsNow(&lv.list, items)
+				if !selectKey(&lv.list, current) && msg.reset {
+					lv.list.ResetSelected()
+				}
+				return m, nil
 			}
 		}
 		return m, nil
@@ -1065,6 +1073,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 func (m model) View() tea.View {
 	content := ""
 	fetching := false
+	loadingMore := ""
 	var detail *pager
 	if len(m.stack) > 0 {
 		top := m.stack[len(m.stack)-1]
@@ -1074,6 +1083,9 @@ func (m model) View() tea.View {
 		} else {
 			content = top.list.View()
 			fetching = top.src != nil && top.src.fetching
+			if top.src != nil && !top.src.done && top.list.FilterState() != list.Unfiltered {
+				loadingMore = fmt.Sprintf(" loading more… %d loaded", len(top.list.Items()))
+			}
 		}
 	}
 	status := ""
@@ -1082,6 +1094,8 @@ func (m model) View() tea.View {
 		status = detail.status()
 	case m.dl != nil:
 		status = m.dlStatus()
+	case loadingMore != "" && !m.loading && m.err == nil:
+		status = m.spinner.View() + loadingMore
 	case m.loading || fetching:
 		status = m.spinner.View() + " loading…"
 	case m.err != nil:
