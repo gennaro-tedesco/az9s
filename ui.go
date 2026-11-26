@@ -33,10 +33,28 @@ const (
 
 type loadedMsg struct {
 	title     string
+	crumb     string
+	help      []key.Binding
 	items     []list.Item
 	resources map[string][]list.Item
 	refresh   bool
 	err       error
+}
+
+type pagerMsg struct {
+	res      item
+	crumb    string
+	header   string
+	content  string
+	filename string
+	err      error
+}
+
+type secretMsg struct {
+	res    item
+	value  string
+	action string
+	err    error
 }
 
 type source struct {
@@ -205,19 +223,33 @@ var (
 	openKey     = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "portal"))
 	copyKey     = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy"))
 	refreshKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh"))
+	revealKey   = key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "reveal"))
+	copyValKey  = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy value"))
+	deadKey     = key.NewBinding(key.WithKeys("D"), key.WithHelp("D", "peek dead-letters"))
+	resHelp     = []key.Binding{typeKey, infoKey, openKey, copyKey, refreshKey}
+	secretHelp  = []key.Binding{revealKey, copyValKey, openKey}
+	sbHelp      = []key.Binding{deadKey, openKey}
+	portalHelp  = []key.Binding{openKey}
 )
 
 type delegate struct {
 	list.DefaultDelegate
-	counts map[string]string
+	counts   map[string]string
+	revealed map[string]string
 }
 
 func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 	right := ""
 	if it, ok := li.(item); ok {
 		right = it.right
-		if it.kind == kindContainer || it.kind == kindFolder {
+		switch it.kind {
+		case kindContainer, kindFolder:
 			right = d.counts[it.countKey()]
+		case kindSecret, kindSetting:
+			right = maskedValue
+			if v, ok := d.revealed[it.key()]; ok {
+				right = ansi.Truncate(strings.Join(strings.Fields(v), " "), m.Width()/2, "…")
+			}
 		}
 		if right != "" {
 			it.title = ansi.Truncate(it.title, m.Width()-rowIndent-lipgloss.Width(it.icon+"  ")-lipgloss.Width(right)-2, "…")
@@ -239,6 +271,7 @@ type model struct {
 	resources        map[string][]list.Item
 	subNames         map[string]string
 	counts           map[string]string
+	revealed         map[string]string
 	subscription     string
 	subscriptionName string
 	typeFilter       string
@@ -261,22 +294,45 @@ func (m *model) flash(text string) tea.Cmd {
 }
 
 func newModel(az *azure) model {
-	return model{az: az, spinner: spinner.New(), bar: progress.New(progress.WithWidth(24)), counts: map[string]string{}, loading: true}
+	return model{az: az, spinner: spinner.New(), bar: progress.New(progress.WithWidth(24)), counts: map[string]string{}, revealed: map[string]string{}, loading: true}
 }
 
 func (m model) newList(items []list.Item, title string, help ...key.Binding) list.Model {
-	l := list.New(items, delegate{DefaultDelegate: list.NewDefaultDelegate(), counts: m.counts}, m.width, m.listHeight())
+	l := list.New(items, delegate{DefaultDelegate: list.NewDefaultDelegate(), counts: m.counts, revealed: m.revealed}, m.width, m.listHeight())
 	l.Title = title
 	l.Filter = fuzzyFilter
 	l.AdditionalShortHelpKeys = func() []key.Binding { return help }
 	return l
 }
 
-func load(title string, fetch func(context.Context) ([]list.Item, error)) tea.Cmd {
+func load(title, crumb string, help []key.Binding, fetch func(context.Context) ([]list.Item, error)) tea.Cmd {
 	return func() tea.Msg {
 		items, err := fetch(context.Background())
-		return loadedMsg{title: title, items: items, err: err}
+		return loadedMsg{title: title, crumb: crumb, help: help, items: items, err: err}
 	}
+}
+
+func showText(res item, crumb, header, content, filename string) tea.Cmd {
+	return func() tea.Msg {
+		return pagerMsg{res: res, crumb: crumb, header: header, content: content, filename: filename}
+	}
+}
+
+func (m model) secret(it item, action string) tea.Cmd {
+	return func() tea.Msg {
+		value, err := m.az.secretValue(context.Background(), it.account, it.title)
+		return secretMsg{res: it, value: value, action: action, err: err}
+	}
+}
+
+func (m model) peek(it item, deadLetter bool) tea.Cmd {
+	title, crumb := it.title+" · peek", it.title
+	if deadLetter {
+		title, crumb = it.title+" · peek dead-letters", it.title+" (DLQ)"
+	}
+	return load(title, crumb, portalHelp, func(ctx context.Context) ([]list.Item, error) {
+		return m.az.peek(ctx, it, deadLetter)
+	})
 }
 
 func (m model) loadAll(refresh bool) tea.Cmd {
@@ -465,11 +521,39 @@ func (m model) open(it item) tea.Cmd {
 	switch it.kind {
 	case kindSubscription, kindAllResources:
 		items := m.resourcesFor(it.subscription, "")
-		return load(it.title, func(context.Context) ([]list.Item, error) {
+		return load(it.title, it.title, resHelp, func(context.Context) ([]list.Item, error) {
 			return items, nil
 		})
 	case kindResource:
 		return m.details(it)
+	case kindKeyVault:
+		return load(it.title+" · secrets", it.title, secretHelp, func(ctx context.Context) ([]list.Item, error) {
+			return m.az.secrets(ctx, it.title, it.id)
+		})
+	case kindSecret:
+		return m.secret(it, "show")
+	case kindServiceBus:
+		return load(it.title+" · queues and topics", it.title, sbHelp, func(ctx context.Context) ([]list.Item, error) {
+			return m.az.sbEntities(ctx, it.id)
+		})
+	case kindTopic:
+		return load(it.account+"/"+it.title+" · subscriptions", it.title, sbHelp, func(ctx context.Context) ([]list.Item, error) {
+			return m.az.sbSubscriptions(ctx, it.id, it.container)
+		})
+	case kindQueue, kindSBSubscription:
+		return m.peek(it, false)
+	case kindMessage:
+		return showText(it, it.title, "message", it.value, "message.json")
+	case kindWebApp:
+		return load(it.title+" · slots", it.title, portalHelp, func(ctx context.Context) ([]list.Item, error) {
+			return m.az.slots(ctx, it.id)
+		})
+	case kindSlot:
+		return load(it.account+" · "+it.title+" · app settings", it.title, secretHelp, func(ctx context.Context) ([]list.Item, error) {
+			return m.az.appSettings(ctx, it)
+		})
+	case kindSetting:
+		return showText(it, it.title, "app setting value", it.value, "")
 	case kindBlob:
 		return m.preview(it)
 	case kindStorageAccount:
@@ -628,8 +712,30 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			m.stack = append(m.stack, level{list: m.newList(subs, msg.title, refreshKey, openKey, copyKey), title: msg.title, crumb: msg.title})
 			return m, nil
 		}
-		m.stack = append(m.stack, level{list: m.newList(msg.items, msg.title, typeKey, infoKey, openKey, copyKey, refreshKey), title: msg.title, crumb: msg.title})
+		m.stack = append(m.stack, level{list: m.newList(msg.items, msg.title, msg.help...), title: msg.title, crumb: msg.crumb})
 		return m, nil
+	case pagerMsg:
+		m.loading = false
+		content := msg.content
+		if msg.filename != "" {
+			content = highlight(content, msg.filename, "", m.width)
+		}
+		return m.pushPager(msg.res.title, msg.crumb, msg.header, content, msg.res), nil
+	case secretMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		switch msg.action {
+		case "reveal":
+			m.revealed[msg.res.key()] = msg.value
+			return m, nil
+		case "copy":
+			cmd := m.flash("copied value of " + msg.res.title)
+			return m, tea.Batch(tea.SetClipboard(msg.value), cmd)
+		}
+		return m.pushPager(msg.res.title, msg.res.title, "secret value", msg.value, msg.res), nil
 	case pageMsg:
 		if msg.gen != msg.src.gen {
 			return m, nil
@@ -813,6 +919,17 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			return m, nil
 		case "y":
 			if it, ok := m.selected(); ok {
+				switch v, revealed := m.revealed[it.key()]; {
+				case it.kind == kindSetting:
+					cmd := m.flash("copied value of " + it.title)
+					return m, tea.Batch(tea.SetClipboard(it.value), cmd)
+				case it.kind == kindSecret && revealed:
+					cmd := m.flash("copied value of " + it.title)
+					return m, tea.Batch(tea.SetClipboard(v), cmd)
+				case it.kind == kindSecret:
+					m.err = nil
+					return m, m.secret(it, "copy")
+				}
 				if text := m.copyTarget(it); text != "" {
 					m.err = nil
 					cmd := m.flash("copied " + text)
@@ -853,6 +970,26 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			return m, top.detail.update(msg)
 		}
 		switch msg.String() {
+		case "v":
+			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && (it.kind == kindSecret || it.kind == kindSetting) {
+				if _, shown := m.revealed[it.key()]; shown {
+					delete(m.revealed, it.key())
+					return m, nil
+				}
+				if it.kind == kindSetting {
+					m.revealed[it.key()] = it.value
+					return m, nil
+				}
+				m.loading = true
+				m.err = nil
+				return m, m.secret(it, "reveal")
+			}
+		case "D":
+			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && (it.kind == kindQueue || it.kind == kindSBSubscription) {
+				m.loading = true
+				m.err, m.info = nil, ""
+				return m, m.peek(it, true)
+			}
 		case "p":
 			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && it.kind == kindBlob {
 				m.loading = true
@@ -879,12 +1016,12 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			}
 		case "i":
 			if it, ok := top.list.SelectedItem().(item); ok && !m.loading {
-				switch it.kind {
-				case kindResource, kindStorageAccount:
+				switch {
+				case it.kind.isResource():
 					m.loading = true
 					m.err, m.info = nil, ""
 					return m, m.details(it)
-				case kindBlob:
+				case it.kind == kindBlob:
 					m.loading = true
 					m.err, m.info = nil, ""
 					return m, m.properties(it)

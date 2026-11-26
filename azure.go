@@ -24,8 +24,10 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/Azure/azure-sdk-for-go/sdk/messaging/azservicebus"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resourcegraph/armresourcegraph"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions"
+	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
@@ -42,7 +44,28 @@ const (
 	kindBlob
 	kindTypeChoice
 	kindAllResources
+	kindKeyVault
+	kindServiceBus
+	kindWebApp
+	kindSecret
+	kindQueue
+	kindTopic
+	kindSBSubscription
+	kindMessage
+	kindSlot
+	kindSetting
 )
+
+var resourceKinds = map[string]kind{
+	"microsoft.storage/storageaccounts": kindStorageAccount,
+	"microsoft.keyvault/vaults":         kindKeyVault,
+	"microsoft.servicebus/namespaces":   kindServiceBus,
+	"microsoft.web/sites":               kindWebApp,
+}
+
+func (k kind) isResource() bool {
+	return k == kindResource || k == kindStorageAccount || k == kindKeyVault || k == kindServiceBus || k == kindWebApp
+}
 
 const allSubscriptions = "*"
 
@@ -103,6 +126,7 @@ type item struct {
 	id           string
 	etag         string
 	access       string
+	value        string
 	subscription string
 	account      string
 	container    string
@@ -119,6 +143,7 @@ type azure struct {
 	cred    azcore.TokenCredential
 	mu      sync.Mutex
 	clients map[string]*azblob.Client
+	vaults  map[string]*azsecrets.Client
 }
 
 func deref[T any](p *T) T {
@@ -182,9 +207,9 @@ func (az *azure) allResources(ctx context.Context) (map[string][]list.Item, erro
 				return s
 			}
 			name, typ, sub := field("name"), field("type"), field("subscriptionId")
-			k := kindResource
-			if strings.EqualFold(typ, "Microsoft.Storage/storageAccounts") {
-				k = kindStorageAccount
+			k, ok := resourceKinds[strings.ToLower(typ)]
+			if !ok {
+				k = kindResource
 			}
 			bySubscription[sub] = append(bySubscription[sub], item{
 				kind:         k,
@@ -510,10 +535,20 @@ var errorHints = map[string]string{
 func shortError(err error) string {
 	var re *azcore.ResponseError
 	if errors.As(err, &re) {
+		if re.StatusCode == 403 && re.RawResponse != nil && strings.HasSuffix(re.RawResponse.Request.URL.Host, ".vault.azure.net") {
+			return fmt.Sprintf("no secret access, needs the 'Key Vault Secrets User' role, an access policy, or network access (%d %s)", re.StatusCode, re.ErrorCode)
+		}
 		if hint, ok := errorHints[re.ErrorCode]; ok {
 			return fmt.Sprintf("%s (%d %s)", hint, re.StatusCode, re.ErrorCode)
 		}
 		return fmt.Sprintf("%d %s", re.StatusCode, re.ErrorCode)
+	}
+	var sbErr *azservicebus.Error
+	if errors.As(err, &sbErr) && sbErr.Code == azservicebus.CodeUnauthorizedAccess {
+		return "no message access, needs the 'Azure Service Bus Data Receiver' role"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timed out, the resource may only be reachable through a private network or VPN"
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
