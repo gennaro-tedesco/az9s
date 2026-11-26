@@ -34,21 +34,17 @@ const (
 	day              = 24 * time.Hour
 	metricsRetention = 93 * day
 	maxQuerySpan     = 30 * day
-	defaultRange     = 5
+	defaultRange     = 4
 )
 
 var chartRanges = []chartRange{
+	{label: "last 5 minutes", span: 5 * time.Minute, interval: "PT1M", layout: "15:04"},
 	{label: "last 30 minutes", span: 30 * time.Minute, interval: "PT1M", layout: "15:04"},
-	{label: "last hour", span: time.Hour, interval: "PT1M", layout: "15:04"},
-	{label: "last 3 hours", span: 3 * time.Hour, interval: "PT5M", layout: "15:04"},
-	{label: "last 6 hours", span: 6 * time.Hour, interval: "PT5M", layout: "15:04"},
-	{label: "last 12 hours", span: 12 * time.Hour, interval: "PT15M", layout: "15:04"},
+	{label: "last 1 hour", span: time.Hour, interval: "PT1M", layout: "15:04"},
+	{label: "last 5 hours", span: 5 * time.Hour, interval: "PT5M", layout: "15:04"},
 	{label: "last 24 hours", span: day, interval: "PT15M", layout: "15:04"},
-	{label: "last 3 days", span: 3 * day, interval: "PT1H", layout: "01/02 15h"},
 	{label: "last 7 days", span: 7 * day, interval: "PT1H", layout: "01/02"},
-	{label: "last 14 days", span: 14 * day, interval: "PT6H", layout: "01/02"},
 	{label: "last 30 days", span: 30 * day, interval: "PT6H", layout: "01/02"},
-	{label: "last 90 days", span: 90 * day, interval: "P1D", layout: "01/02"},
 }
 
 type metricSeries map[string][]tslc.TimePoint
