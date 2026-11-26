@@ -148,6 +148,7 @@ type level struct {
 	crumb   string
 	restore string
 	detail  *pager
+	chart   *chartView
 	res     item
 }
 
@@ -234,7 +235,8 @@ var (
 	deadKey     = key.NewBinding(key.WithKeys("D"), key.WithHelp("D", "peek dead-letters"))
 	resHelp     = []key.Binding{typeKey, infoKey, openKey, copyKey, refreshKey}
 	secretHelp  = []key.Binding{revealKey, copyValKey, openKey}
-	sbHelp      = []key.Binding{deadKey, openKey}
+	chartKey    = key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "chart"))
+	sbHelp      = []key.Binding{chartKey, deadKey, openKey}
 	portalHelp  = []key.Binding{openKey}
 )
 
@@ -634,6 +636,9 @@ func (m model) selected() (item, bool) {
 	if top.detail != nil {
 		return top.res, true
 	}
+	if top.chart != nil {
+		return top.chart.target, true
+	}
 	it, ok := top.list.SelectedItem().(item)
 	return it, ok
 }
@@ -655,7 +660,7 @@ func (m model) after() tea.Cmd {
 		return nil
 	}
 	top := m.stack[len(m.stack)-1]
-	if top.detail != nil {
+	if top.detail != nil || top.chart != nil {
 		return nil
 	}
 	var cmds []tea.Cmd
@@ -867,6 +872,17 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			return m, nil
 		}
 		return m.pushPager(msg.res.title, msg.res.title+" (properties)", "blob properties", highlight(msg.text, "properties.yaml", "", m.width), msg.res), nil
+	case chartMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		msg.cv.data, msg.cv.from, msg.cv.to = msg.data, msg.from, msg.to
+		if msg.push {
+			m.stack = append(m.stack, level{title: msg.cv.title(), crumb: "chart", chart: msg.cv})
+		}
+		return m, nil
 	case statusMsg:
 		m.err = msg.err
 		if msg.err != nil {
@@ -979,6 +995,20 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if top.chart != nil {
+			switch k := msg.String(); k {
+			case "1", "2", "3", "r":
+				if m.loading {
+					return m, nil
+				}
+				if k != "r" {
+					top.chart.rangeIdx = int(k[0] - '1')
+				}
+				m.loading, m.err = true, nil
+				return m, m.loadChart(top.chart, false)
+			}
+			return m, nil
+		}
 		if top.detail != nil {
 			return m, top.detail.update(msg)
 		}
@@ -996,6 +1026,12 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				m.loading = true
 				m.err = nil
 				return m, m.secret(it, "reveal")
+			}
+		case "g":
+			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && (it.kind == kindServiceBus || it.kind == kindQueue || it.kind == kindTopic || it.kind == kindSBSubscription) {
+				m.loading = true
+				m.err, m.info = nil, ""
+				return m, m.loadChart(newChartView(it), true)
 			}
 		case "D":
 			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && (it.kind == kindQueue || it.kind == kindSBSubscription) {
@@ -1080,12 +1116,17 @@ func (m model) View() tea.View {
 	fetching := false
 	loadingMore := ""
 	var detail *pager
+	chart := false
 	if len(m.stack) > 0 {
 		top := m.stack[len(m.stack)-1]
-		if top.detail != nil {
+		switch {
+		case top.detail != nil:
 			detail = top.detail
 			content = detail.view(top.title)
-		} else {
+		case top.chart != nil:
+			chart = true
+			content = top.chart.view(m.width, m.listHeight())
+		default:
 			content = top.list.View()
 			fetching = top.src != nil && top.src.fetching
 			if top.src != nil && !top.src.done && top.list.FilterState() != list.Unfiltered {
@@ -1109,6 +1150,8 @@ func (m model) View() tea.View {
 		status = infoStyle.Render(m.info)
 	case detail != nil:
 		status = detail.status()
+	case chart:
+		status = rightStyle.Render("1 hour · 2 day · 3 week · r refresh · o portal · esc back")
 	}
 	v := tea.NewView(m.breadcrumb() + "\n" + content + "\n" + ansi.Truncate(status, m.width, "…"))
 	v.AltScreen = true

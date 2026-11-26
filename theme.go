@@ -265,7 +265,7 @@ func wrapNames(names []string, width int) string {
 	return strings.Join(append(lines, line), "\n")
 }
 
-var themeLine =regexp.MustCompile(`(?m)^[ \t]*theme[ \t]*=.*$`)
+var themeLine = regexp.MustCompile(`(?m)^[ \t]*theme[ \t]*=.*$`)
 
 func setTheme(name string) error {
 	if _, ok := themes[name]; !ok {
