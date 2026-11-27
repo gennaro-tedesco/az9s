@@ -184,28 +184,27 @@ func selectKey(l *list.Model, key string) bool {
 }
 
 func fuzzyFilter(term string, targets []string) []list.Rank {
-	words := strings.Fields(term)
-	if len(words) <= 1 {
-		return list.DefaultFilter(strings.TrimSpace(term), targets)
-	}
-	ranks := list.DefaultFilter(words[0], targets)
-	for _, w := range words[1:] {
-		matches := map[int][]int{}
-		for _, r := range list.DefaultFilter(w, targets) {
-			matches[r.Index] = r.MatchedIndexes
-		}
-		kept := ranks[:0]
-		for _, r := range ranks {
-			if mi, ok := matches[r.Index]; ok {
-				r.MatchedIndexes = append(r.MatchedIndexes, mi...)
-				kept = append(kept, r)
+	words := strings.Fields(strings.ToLower(term))
+	var ranks []list.Rank
+	for i, t := range targets {
+		lt := strings.ToLower(t)
+		var idx []int
+		matched := true
+		for _, w := range words {
+			p := strings.Index(lt, w)
+			if p < 0 {
+				matched = false
+				break
+			}
+			start := utf8.RuneCountInString(lt[:p])
+			for j := range utf8.RuneCountInString(w) {
+				idx = append(idx, start+j)
 			}
 		}
-		ranks = kept
-	}
-	for i := range ranks {
-		slices.Sort(ranks[i].MatchedIndexes)
-		ranks[i].MatchedIndexes = slices.Compact(ranks[i].MatchedIndexes)
+		if matched {
+			slices.Sort(idx)
+			ranks = append(ranks, list.Rank{Index: i, MatchedIndexes: slices.Compact(idx)})
+		}
 	}
 	return ranks
 }
