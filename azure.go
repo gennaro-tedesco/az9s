@@ -52,17 +52,20 @@ const (
 	kindSBSubscription
 	kindSlot
 	kindSetting
+	kindEventHubs
+	kindEventHub
 )
 
 var resourceKinds = map[string]kind{
 	"microsoft.storage/storageaccounts": kindStorageAccount,
 	"microsoft.keyvault/vaults":         kindKeyVault,
 	"microsoft.servicebus/namespaces":   kindServiceBus,
+	"microsoft.eventhub/namespaces":     kindEventHubs,
 	"microsoft.web/sites":               kindWebApp,
 }
 
 func (k kind) isResource() bool {
-	return k == kindResource || k == kindStorageAccount || k == kindKeyVault || k == kindServiceBus || k == kindWebApp
+	return k == kindResource || k == kindStorageAccount || k == kindKeyVault || k == kindServiceBus || k == kindEventHubs || k == kindWebApp
 }
 
 const allSubscriptions = "*"

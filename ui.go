@@ -80,6 +80,22 @@ type source struct {
 	gen       int
 }
 
+type stream struct {
+	next pageFunc
+	done bool
+}
+
+type streamMsg struct {
+	s     *stream
+	title string
+	crumb string
+	help  []key.Binding
+	items []list.Item
+	more  bool
+	push  bool
+	err   error
+}
+
 type pageMsg struct {
 	src   *source
 	gen   int
@@ -159,6 +175,7 @@ type level struct {
 	restore string
 	detail  *pager
 	chart   *chartView
+	stream  *stream
 	res     item
 }
 
@@ -243,8 +260,6 @@ var (
 	copyValKey    = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy value"))
 	resHelp       = []key.Binding{typeKey, infoKey, openKey, copyKey, refreshKey}
 	secretHelp    = []key.Binding{revealKey, copyValKey, openKey}
-	chartKey      = key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "chart"))
-	sbHelp        = []key.Binding{chartKey, openKey}
 	portalHelp    = []key.Binding{openKey}
 	cursorUpKey   = list.DefaultKeyMap().CursorUp
 	cursorDownKey = list.DefaultKeyMap().CursorDown
@@ -339,6 +354,21 @@ func load(title, crumb string, help []key.Binding, fetch func(context.Context) (
 	return func() tea.Msg {
 		items, err := fetch(context.Background())
 		return loadedMsg{title: title, crumb: crumb, help: help, items: items, err: err}
+	}
+}
+
+func openStream(title, crumb string, help []key.Binding, next pageFunc) tea.Cmd {
+	s := &stream{next: next}
+	return func() tea.Msg {
+		items, more, err := next(context.Background())
+		return streamMsg{s: s, title: title, crumb: crumb, help: help, items: items, more: more, push: true, err: err}
+	}
+}
+
+func nextPage(s *stream) tea.Cmd {
+	return func() tea.Msg {
+		items, more, err := s.next(context.Background())
+		return streamMsg{s: s, items: items, more: more, err: err}
 	}
 }
 
@@ -556,14 +586,12 @@ func (m model) open(it item) tea.Cmd {
 	case kindSecret:
 		return m.secret(it, "show")
 	case kindServiceBus:
-		return load(it.title+" · queues and topics", it.title, sbHelp, func(ctx context.Context) ([]list.Item, error) {
-			return m.az.sbEntities(ctx, it.id)
-		})
+		return openStream(it.title+" · queues and topics", it.title, portalHelp, m.az.sbEntityPages(it.id))
 	case kindTopic:
-		return load(it.account+"/"+it.title+" · subscriptions", it.title, sbHelp, func(ctx context.Context) ([]list.Item, error) {
-			return m.az.sbSubscriptions(ctx, it.id, it.container)
-		})
-	case kindQueue, kindSBSubscription:
+		return openStream(it.account+"/"+it.title+" · subscriptions", it.title, portalHelp, m.az.sbSubscriptionPages(it.id, it.container))
+	case kindEventHubs:
+		return openStream(it.title+" · event hubs", it.title, portalHelp, m.az.eventHubPages(it.id))
+	case kindQueue, kindSBSubscription, kindEventHub:
 		return m.loadChart(newChartView(it), true)
 	case kindWebApp:
 		return load(it.title+" · slots", it.title, portalHelp, func(ctx context.Context) ([]list.Item, error) {
@@ -735,6 +763,33 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			return m, nil
 		}
 		m.stack = append(m.stack, level{list: m.newList(msg.items, msg.title, msg.help...), title: msg.title, crumb: msg.crumb})
+		return m, nil
+	case streamMsg:
+		if msg.push {
+			m.loading = false
+		}
+		msg.s.done = msg.err != nil || !msg.more
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		var cmd tea.Cmd
+		if !msg.s.done {
+			cmd = nextPage(msg.s)
+		}
+		if msg.push {
+			m.stack = append(m.stack, level{list: m.newList(sortItems(msg.items), msg.title, msg.help...), stream: msg.s, title: msg.title, crumb: msg.crumb})
+			return m, cmd
+		}
+		for i := range m.stack {
+			if lv := &m.stack[i]; lv.stream == msg.s {
+				current := selectedKey(lv.list)
+				setItemsNow(&lv.list, sortItems(append(slices.Clone(lv.list.Items()), msg.items...)))
+				selectKey(&lv.list, current)
+				return m, cmd
+			}
+		}
+		msg.s.done = true
 		return m, nil
 	case subsMsg:
 		m.loading = m.pending != nil
@@ -931,7 +986,9 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			m.err = msg.err
 			return m, nil
 		}
-		msg.cv.data, msg.cv.from, msg.cv.to = msg.data, msg.from, msg.to
+		msg.cv.known = msg.known
+		msg.cv.setData(msg.data)
+		msg.cv.from, msg.cv.to = msg.from, msg.to
 		if msg.push {
 			m.stack = append(m.stack, level{title: msg.cv.title(), crumb: "chart", chart: msg.cv})
 		}
@@ -986,22 +1043,6 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		}
 		if top.detail != nil && top.detail.searching {
 			return m, top.detail.update(msg)
-		}
-		if cv := top.chart; cv != nil && cv.picking {
-			switch msg.String() {
-			case "up", "k":
-				cv.cursor = max(cv.cursor-1, 0)
-			case "down", "j":
-				cv.cursor = min(cv.cursor+1, len(chartRanges)-1)
-			case "esc", "t", "q":
-				cv.picking = false
-			case "enter":
-				cv.picking = false
-				cv.rangeIdx, cv.offset = cv.cursor, 0
-				m.loading, m.err = true, nil
-				return m, m.loadChart(cv, false)
-			}
-			return m, nil
 		}
 		switch msg.String() {
 		case "q":
@@ -1066,8 +1107,18 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		}
 		if cv := top.chart; cv != nil && !m.loading {
 			switch msg.String() {
-			case "t":
-				cv.picking, cv.cursor = true, cv.rangeIdx
+			case "tab":
+				cv.timeFocus = !cv.timeFocus
+			case "up", "k":
+				if cv.move(-1) {
+					m.loading, m.err = true, nil
+					return m, m.loadChart(cv, false)
+				}
+			case "down", "j":
+				if cv.move(1) {
+					m.loading, m.err = true, nil
+					return m, m.loadChart(cv, false)
+				}
 			case "left", "h":
 				if cv.pan(-1) {
 					m.loading, m.err = true, nil
@@ -1104,12 +1155,6 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				m.loading = true
 				m.err = nil
 				return m, m.secret(it, "reveal")
-			}
-		case "g":
-			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && (it.kind == kindServiceBus || it.kind == kindQueue || it.kind == kindTopic || it.kind == kindSBSubscription) {
-				m.loading = true
-				m.err, m.info = nil, ""
-				return m, m.loadChart(newChartView(it), true)
 			}
 		case "p":
 			if it, ok := top.list.SelectedItem().(item); ok && !m.loading && it.kind == kindBlob {
@@ -1190,6 +1235,30 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 	if top.detail != nil {
 		return m, top.detail.update(msg)
 	}
+	if cv := top.chart; cv != nil {
+		if m.loading {
+			return m, nil
+		}
+		reload := false
+		switch mm := msg.(type) {
+		case tea.MouseWheelMsg:
+			switch mm.Button {
+			case tea.MouseWheelUp:
+				reload = cv.move(-1)
+			case tea.MouseWheelDown:
+				reload = cv.move(1)
+			}
+		case tea.MouseClickMsg:
+			if mm.Button == tea.MouseLeft {
+				reload = cv.click(mm.X, mm.Y-1, m.listHeight())
+			}
+		}
+		if reload {
+			m.loading, m.err = true, nil
+			return m, m.loadChart(cv, false)
+		}
+		return m, nil
+	}
 	if top.chart == nil {
 		switch mm := msg.(type) {
 		case tea.MouseWheelMsg:
@@ -1245,12 +1314,9 @@ func (m model) View() tea.View {
 		case top.chart != nil:
 			chart = top.chart
 			content = top.chart.view(m.width, m.listHeight())
-			if top.chart.picking {
-				content = top.chart.picker(m.width, m.listHeight())
-			}
 		default:
 			content = top.list.View()
-			fetching = top.src != nil && top.src.fetching
+			fetching = top.src != nil && top.src.fetching || top.stream != nil && !top.stream.done
 			if top.src != nil && !top.src.done && top.list.FilterState() != list.Unfiltered {
 				loadingMore = fmt.Sprintf(" loading more… %d loaded", len(top.list.Items()))
 			}
@@ -1276,10 +1342,8 @@ func (m model) View() tea.View {
 		status = infoStyle.Render(m.info)
 	case detail != nil:
 		status = detail.status()
-	case chart != nil && chart.picking:
-		status = rightStyle.Render("↑/↓ choose · enter apply · esc close")
 	case chart != nil:
-		status = rightStyle.Render("t time range · ←/→ earlier/later · r refresh · o portal · esc back")
+		status = rightStyle.Render("tab switch panel · ↑/↓ select · ←/→ earlier/later · r refresh · o portal · esc back")
 	}
 	v := tea.NewView(m.breadcrumb() + "\n" + content + "\n" + ansi.Truncate(status, m.width, "…"))
 	v.AltScreen = true
