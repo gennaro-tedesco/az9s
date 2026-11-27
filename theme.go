@@ -14,7 +14,7 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/list"
-	"charm.land/glamour/v2/styles"
+	glamourstyles "charm.land/glamour/v2/styles"
 	"charm.land/lipgloss/v2"
 	"github.com/BurntSushi/toml"
 	chromastyles "github.com/alecthomas/chroma/v2/styles"
@@ -103,7 +103,27 @@ var themes = map[string]palette{
 	},
 }
 
-var theme = themes[defaultTheme]
+type styles struct {
+	palette
+	err   lipgloss.Style
+	info  lipgloss.Style
+	warn  lipgloss.Style
+	muted lipgloss.Style
+	title lipgloss.Style
+	crumb lipgloss.Style
+}
+
+func newStyles(p palette) styles {
+	return styles{
+		palette: p,
+		err:     lipgloss.NewStyle().Foreground(col(p.Error)),
+		info:    lipgloss.NewStyle().Foreground(col(p.Success)),
+		warn:    lipgloss.NewStyle().Foreground(col(p.Warning)).Bold(true),
+		muted:   lipgloss.NewStyle().Foreground(col(p.Muted)),
+		title:   lipgloss.NewStyle().Bold(true).Foreground(col(p.TitleFG)).Background(col(p.TitleBG)).Padding(0, 1),
+		crumb:   lipgloss.NewStyle().Foreground(col(p.Muted)).Padding(0, 1),
+	}
+}
 
 func col(s string) color.Color { return lipgloss.Color(s) }
 
@@ -144,7 +164,7 @@ func resolveTheme(cfg config) (palette, string, error) {
 		p.syntax = cfg.Syntax
 	}
 	if cfg.Markdown != "" {
-		if _, ok := styles.DefaultStyles[cfg.Markdown]; !ok {
+		if _, ok := glamourstyles.DefaultStyles[cfg.Markdown]; !ok {
 			return p, name, fmt.Errorf("unknown markdown style %q, run 'az9s --theme' to list styles", cfg.Markdown)
 		}
 		p.markdown = cfg.Markdown
@@ -164,19 +184,8 @@ func resolveTheme(cfg config) (palette, string, error) {
 	return p, name, nil
 }
 
-func applyTheme(p palette) {
-	theme = p
-	errStyle = lipgloss.NewStyle().Foreground(col(p.Error))
-	infoStyle = lipgloss.NewStyle().Foreground(col(p.Success))
-	warnStyle = lipgloss.NewStyle().Foreground(col(p.Warning)).Bold(true)
-	rightStyle = lipgloss.NewStyle().Foreground(col(p.Muted))
-	crumbStyle = lipgloss.NewStyle().Foreground(col(p.Muted)).Padding(0, 1)
-	gutterStyle = lipgloss.NewStyle().Foreground(col(p.Muted))
-	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(col(p.TitleFG)).Background(col(p.TitleBG)).Padding(0, 1)
-}
-
-func styleList(l *list.Model, d *list.DefaultDelegate) {
-	p := theme
+func styleList(st styles, l *list.Model, d *list.DefaultDelegate) {
+	p := st.palette
 	s := list.NewDefaultItemStyles(!p.light)
 	s.NormalTitle = s.NormalTitle.Foreground(col(p.Text))
 	s.NormalDesc = s.NormalDesc.Foreground(col(p.Subtext))
@@ -224,6 +233,7 @@ func listThemes() error {
 		return err
 	}
 	current := cmp.Or(os.Getenv("AZ9S_THEME"), cfg.Theme, defaultTheme)
+	muted := lipgloss.NewStyle().Foreground(col("8"))
 	lipgloss.Println("Themes:")
 	for _, name := range themeOrder {
 		p := themes[name]
@@ -231,15 +241,14 @@ func listThemes() error {
 		if name == current {
 			marker = lipgloss.NewStyle().Foreground(col(p.Accent)).Render("● ")
 		}
-		lipgloss.Println(fmt.Sprintf("  %s%-18s %s  %s", marker, name, swatch(p), rightStyle.Render("syntax: "+p.syntax+" · markdown: "+p.markdown)))
+		lipgloss.Println(fmt.Sprintf("  %s%-18s %s  %s", marker, name, swatch(p), muted.Render("syntax: "+p.syntax+" · markdown: "+p.markdown)))
 	}
-	muted := lipgloss.NewStyle().Foreground(col("8"))
 	lipgloss.Println()
 	lipgloss.Println("Syntax styles (config key 'syntax'):")
 	lipgloss.Println(muted.PaddingLeft(2).Render(wrapNames(chromastyles.Names(), 96)))
 	lipgloss.Println()
 	lipgloss.Println("Markdown styles (config key 'markdown'):")
-	lipgloss.Println(muted.PaddingLeft(2).Render(strings.Join(slices.Sorted(maps.Keys(styles.DefaultStyles)), ", ")))
+	lipgloss.Println(muted.PaddingLeft(2).Render(strings.Join(slices.Sorted(maps.Keys(glamourstyles.DefaultStyles)), ", ")))
 	lipgloss.Println()
 	lipgloss.Println("Colour overrides (config table [colors], hex like \"#cba6f7\" or ANSI 0-255):")
 	lipgloss.Println(muted.PaddingLeft(2).Render("accent, accent_dim, text, subtext, muted, title_fg, title_bg, error, success, warning, highlight, selected"))

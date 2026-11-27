@@ -12,12 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/monitor/armmonitor"
 	tslc "github.com/NimbleMarkets/ntcharts/v2/linechart/timeserieslinechart"
 )
 
@@ -39,7 +35,6 @@ type chartRange struct {
 const (
 	day              = 24 * time.Hour
 	metricsRetention = 93 * day
-	maxQuerySpan     = 30 * day
 	defaultRange     = 4
 )
 
@@ -56,6 +51,7 @@ var chartRanges = []chartRange{
 type metricSeries map[string][]tslc.TimePoint
 
 type chartView struct {
+	st        styles
 	target    item
 	entity    string
 	note      string
@@ -66,6 +62,29 @@ type chartView struct {
 	data      map[string]metricSeries
 	entities  []string
 	known     []string
+}
+
+type chartMsg struct {
+	cv    *chartView
+	data  map[string]metricSeries
+	known []string
+	from  time.Time
+	to    time.Time
+	push  bool
+	err   error
+}
+
+func newChartView(it item, st styles) *chartView {
+	cv := &chartView{st: st, target: it, rangeIdx: defaultRange, entity: it.entity.name}
+	if it.kind == kindSBSubscription {
+		cv.entity = it.entity.topic
+		cv.note = "Azure has no per-subscription metrics, showing topic " + it.entity.topic
+	}
+	return cv
+}
+
+func (cv *chartView) eventHub() bool {
+	return cv.target.kind == kindEventHub
 }
 
 func (cv *chartView) setData(data map[string]metricSeries) {
@@ -104,6 +123,15 @@ func (cv *chartView) setRange(i int) bool {
 	return true
 }
 
+func (cv *chartView) pan(direction int) bool {
+	r := chartRanges[cv.rangeIdx]
+	offset := cv.offset - time.Duration(direction)*r.span/2
+	offset = min(max(offset, 0), metricsRetention-r.span)
+	changed := offset != cv.offset
+	cv.offset = offset
+	return changed
+}
+
 func (cv *chartView) layout(height int) (rows, start, panelHeight int) {
 	n := len(cv.entities) + 1
 	rows = boxRows
@@ -125,11 +153,109 @@ func (cv *chartView) click(x, y, height int) bool {
 	return false
 }
 
+func (m model) chartKey(msg tea.KeyPressMsg, cv *chartView) (model, tea.Cmd) {
+	if m.loading {
+		return m, nil
+	}
+	reload := false
+	switch msg.String() {
+	case "tab":
+		cv.timeFocus = !cv.timeFocus
+	case "up", "k":
+		reload = cv.move(-1)
+	case "down", "j":
+		reload = cv.move(1)
+	case "left", "h":
+		reload = cv.pan(-1)
+	case "right", "l":
+		reload = cv.pan(1)
+	case "r":
+		reload = true
+	}
+	return m.reloadChart(cv, reload)
+}
+
+func (m model) chartMouse(msg tea.Msg, cv *chartView) (model, tea.Cmd) {
+	if m.loading {
+		return m, nil
+	}
+	reload := false
+	switch mm := msg.(type) {
+	case tea.MouseWheelMsg:
+		switch mm.Button {
+		case tea.MouseWheelUp:
+			reload = cv.move(-1)
+		case tea.MouseWheelDown:
+			reload = cv.move(1)
+		}
+	case tea.MouseClickMsg:
+		if mm.Button == tea.MouseLeft {
+			reload = cv.click(mm.X, mm.Y-1, m.listHeight())
+		}
+	}
+	return m.reloadChart(cv, reload)
+}
+
+func (m model) reloadChart(cv *chartView, reload bool) (model, tea.Cmd) {
+	if !reload {
+		return m, nil
+	}
+	return m.run(m.loadChart(cv, false))
+}
+
+func (m model) loadChart(cv *chartView, push bool) job {
+	r := chartRanges[cv.rangeIdx]
+	end := time.Now().Truncate(time.Minute).Add(-cv.offset)
+	from := end.Add(-r.span)
+	namespaceID := cv.target.id
+	metricNamespace, entities := "Microsoft.ServiceBus/namespaces", m.az.sbEntities
+	if cv.eventHub() {
+		metricNamespace, entities = "Microsoft.EventHub/namespaces", m.az.eventHubs
+	}
+	known := cv.known
+	return func(ctx context.Context) tea.Msg {
+		var listErr error
+		var wg sync.WaitGroup
+		if known == nil {
+			wg.Go(func() {
+				var items []item
+				items, listErr = entities(ctx, namespaceID)
+				known = []string{}
+				for _, it := range items {
+					known = append(known, it.entity.name)
+				}
+			})
+		}
+		raw, err := m.az.metrics(ctx, namespaceID, metricNamespace, []string{metricIncoming, metricOutgoing}, r.interval, from, end)
+		wg.Wait()
+		if err := cmp.Or(err, listErr); err != nil {
+			return chartMsg{cv: cv, err: err}
+		}
+		return chartMsg{cv: cv, data: withKnown(raw, known), known: known, from: from, to: end, push: push}
+	}
+}
+
+func withKnown(raw map[string]metricValues, known []string) map[string]metricSeries {
+	data := map[string]metricSeries{}
+	seen := map[string]bool{}
+	for entity, values := range raw {
+		data[entity] = toSeries(values)
+		seen[strings.ToLower(entity)] = true
+	}
+	for _, name := range known {
+		if lower := strings.ToLower(name); !seen[lower] {
+			data[name] = metricSeries{}
+			seen[lower] = true
+		}
+	}
+	return data
+}
+
 func (cv *chartView) series() metricSeries {
 	if cv.entity != "" {
 		return cv.data[cv.entity]
 	}
-	sums := map[string]map[time.Time]float64{}
+	sums := metricValues{}
 	for _, s := range cv.data {
 		for name, points := range s {
 			if sums[name] == nil {
@@ -143,7 +269,7 @@ func (cv *chartView) series() metricSeries {
 	return toSeries(sums)
 }
 
-func toSeries(values map[string]map[time.Time]float64) metricSeries {
+func toSeries(values metricValues) metricSeries {
 	data := metricSeries{}
 	for name, byTime := range values {
 		points := make([]tslc.TimePoint, 0, len(byTime))
@@ -156,27 +282,39 @@ func toSeries(values map[string]map[time.Time]float64) metricSeries {
 	return data
 }
 
-func box(label string, labels []string, sel int, focused bool, width int) string {
-	out := []string{titleStyle.Render(label), ""}
+func (st styles) box(label string, labels []string, sel int, focused bool, width int) string {
+	out := []string{st.title.Render(label), ""}
 	for i := range boxRows {
 		if i >= len(labels) {
 			out = append(out, "")
 			continue
 		}
-		style := lipgloss.NewStyle().Foreground(col(theme.Text))
+		style := lipgloss.NewStyle().Foreground(col(st.Text))
 		marker := "  "
 		if i == sel {
-			style = lipgloss.NewStyle().Foreground(col(theme.Accent)).Bold(true)
+			style = lipgloss.NewStyle().Foreground(col(st.Accent)).Bold(true)
 			marker = "▸ "
 		}
 		out = append(out, style.Render(marker+labels[i]))
 	}
-	border := theme.Muted
+	border := st.Muted
 	if focused {
-		border = theme.Accent
+		border = st.Accent
 	}
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(col(border)).Padding(0, 2).
 		Render(lipgloss.NewStyle().Width(width).Render(strings.Join(out, "\n")))
+}
+
+func (st styles) boxWidth(label string, labels []string) int {
+	w := lipgloss.Width(st.title.Render(label))
+	for _, l := range labels {
+		w = max(w, 2+lipgloss.Width(l))
+	}
+	return w
+}
+
+func (st styles) legend(c, label string) string {
+	return lipgloss.NewStyle().Foreground(col(c)).Render("■ ") + label
 }
 
 func (cv *chartView) entityLabel() string {
@@ -186,20 +324,12 @@ func (cv *chartView) entityLabel() string {
 	return "Queues and topics"
 }
 
-func boxWidth(label string, labels []string) int {
-	w := lipgloss.Width(titleStyle.Render(label))
-	for _, l := range labels {
-		w = max(w, 2+lipgloss.Width(l))
-	}
-	return w
-}
-
 func (cv *chartView) entityBox(rows, start int) string {
 	var labels []string
 	for _, n := range cv.names() {
 		labels = append(labels, cmp.Or(n, allEntities))
 	}
-	return box(cv.entityLabel(), labels[start:min(start+rows, len(labels))], cv.index()-start, !cv.timeFocus, boxWidth(cv.entityLabel(), labels))
+	return cv.st.box(cv.entityLabel(), labels[start:min(start+rows, len(labels))], cv.index()-start, !cv.timeFocus, cv.st.boxWidth(cv.entityLabel(), labels))
 }
 
 func (cv *chartView) timeBox() string {
@@ -207,155 +337,11 @@ func (cv *chartView) timeBox() string {
 	for _, r := range chartRanges {
 		labels = append(labels, r.label)
 	}
-	return box("Time range", labels, cv.rangeIdx, cv.timeFocus, boxWidth("Time range", labels))
-}
-
-func (cv *chartView) pan(direction int) bool {
-	r := chartRanges[cv.rangeIdx]
-	offset := cv.offset - time.Duration(direction)*r.span/2
-	offset = min(max(offset, 0), metricsRetention-r.span)
-	changed := offset != cv.offset
-	cv.offset = offset
-	return changed
-}
-
-type chartMsg struct {
-	cv    *chartView
-	data  map[string]metricSeries
-	known []string
-	from  time.Time
-	to    time.Time
-	push  bool
-	err   error
-}
-
-func (az *azure) metrics(ctx context.Context, namespaceID, metricNamespace string, names []string, r chartRange, start, end time.Time) (map[string]metricSeries, error) {
-	id, err := arm.ParseResourceID(namespaceID)
-	if err != nil {
-		return nil, err
-	}
-	client, err := armmonitor.NewMetricsClient(id.SubscriptionID, az.cred, nil)
-	if err != nil {
-		return nil, err
-	}
-	merged := map[string]map[string]map[time.Time]float64{}
-	for from := start; from.Before(end); {
-		until := from.Add(maxQuerySpan)
-		if until.After(end) {
-			until = end
-		}
-		opts := &armmonitor.MetricsClientListOptions{
-			Timespan:        to.Ptr(from.UTC().Format(time.RFC3339) + "/" + until.UTC().Format(time.RFC3339)),
-			Interval:        to.Ptr(r.interval),
-			Metricnames:     to.Ptr(strings.Join(names, ",")),
-			Aggregation:     to.Ptr("Total"),
-			Metricnamespace: to.Ptr(metricNamespace),
-			Filter:          to.Ptr("EntityName eq '*'"),
-			Top:             to.Ptr[int32](1000),
-		}
-		resp, err := client.List(ctx, namespaceID, opts)
-		if err != nil {
-			return nil, err
-		}
-		for _, metric := range resp.Value {
-			if metric.Name == nil {
-				continue
-			}
-			name := deref(metric.Name.Value)
-			for _, ts := range metric.Timeseries {
-				entity := ""
-				for _, md := range ts.Metadatavalues {
-					if md.Name != nil && strings.EqualFold(deref(md.Name.Value), "EntityName") {
-						entity = deref(md.Value)
-					}
-				}
-				if merged[entity] == nil {
-					merged[entity] = map[string]map[time.Time]float64{}
-				}
-				if merged[entity][name] == nil {
-					merged[entity][name] = map[time.Time]float64{}
-				}
-				for _, v := range ts.Data {
-					if v.TimeStamp == nil {
-						continue
-					}
-					merged[entity][name][*v.TimeStamp] = deref(v.Total)
-				}
-			}
-		}
-		from = until
-	}
-	data := map[string]metricSeries{}
-	for entity, values := range merged {
-		data[entity] = toSeries(values)
-	}
-	return data, nil
-}
-
-func (m model) loadChart(cv *chartView, push bool) tea.Cmd {
-	r := chartRanges[cv.rangeIdx]
-	end := time.Now().Truncate(time.Minute).Add(-cv.offset)
-	from := end.Add(-r.span)
-	namespaceID := cv.target.id
-	metricNamespace := "Microsoft.ServiceBus/namespaces"
-	if cv.eventHub() {
-		metricNamespace = "Microsoft.EventHub/namespaces"
-	}
-	names := []string{metricIncoming, metricOutgoing}
-	entities := m.az.sbEntities
-	if cv.eventHub() {
-		entities = m.az.eventHubs
-	}
-	known := cv.known
-	return func() tea.Msg {
-		ctx := context.Background()
-		var listErr error
-		var wg sync.WaitGroup
-		if known == nil {
-			wg.Go(func() {
-				var items []list.Item
-				items, listErr = entities(ctx, namespaceID)
-				known = []string{}
-				for _, li := range items {
-					known = append(known, li.(item).container)
-				}
-			})
-		}
-		data, err := m.az.metrics(ctx, namespaceID, metricNamespace, names, r, from, end)
-		wg.Wait()
-		if err := cmp.Or(err, listErr); err != nil {
-			return chartMsg{cv: cv, err: err}
-		}
-		for _, name := range known {
-			if !slices.ContainsFunc(slices.Collect(maps.Keys(data)), func(e string) bool { return strings.EqualFold(e, name) }) {
-				data[name] = metricSeries{}
-			}
-		}
-		return chartMsg{cv: cv, data: data, known: known, from: from, to: end, push: push}
-	}
-}
-
-func newChartView(it item) *chartView {
-	cv := &chartView{target: it, rangeIdx: defaultRange}
-	switch it.kind {
-	case kindQueue, kindTopic, kindEventHub:
-		cv.entity = it.container
-	case kindSBSubscription:
-		cv.entity = it.container
-		cv.note = "Azure has no per-subscription metrics, showing topic " + it.container
-	}
-	return cv
-}
-
-func (cv *chartView) eventHub() bool {
-	return cv.target.kind == kindEventHubs || cv.target.kind == kindEventHub
+	return cv.st.box("Time range", labels, cv.rangeIdx, cv.timeFocus, cv.st.boxWidth("Time range", labels))
 }
 
 func (cv *chartView) title() string {
-	name := cv.target.account
-	if cv.target.kind == kindServiceBus || cv.target.kind == kindEventHubs {
-		name = cv.target.title
-	}
+	name := cv.target.entity.namespace
 	if cv.offset == 0 || cv.from.IsZero() {
 		return name + " · " + chartRanges[cv.rangeIdx].label
 	}
@@ -378,18 +364,14 @@ func sum(points []tslc.TimePoint) float64 {
 	return total
 }
 
-func legend(c, label string) string {
-	return lipgloss.NewStyle().Foreground(col(c)).Render("■ ") + label
-}
-
 func (cv *chartView) panel(width, height int, data metricSeries, names []string, colors []string) string {
 	r := chartRanges[cv.rangeIdx]
 	top := 1.0
 	for _, n := range names {
 		top = max(top, peak(data[n]))
 	}
-	axis := lipgloss.NewStyle().Foreground(col(theme.Muted))
-	label := lipgloss.NewStyle().Foreground(col(theme.Subtext))
+	axis := lipgloss.NewStyle().Foreground(col(cv.st.Muted))
+	label := lipgloss.NewStyle().Foreground(col(cv.st.Subtext))
 	step := niceStep(top * 1.05 / 5)
 	yMax := math.Ceil(top*1.05/step) * step
 	half := yMax / float64(max(height-2, 1)) / 2
@@ -418,15 +400,15 @@ func (cv *chartView) panel(width, height int, data metricSeries, names []string,
 }
 
 func (cv *chartView) view(width, height int) string {
-	header := titleStyle.Render(cv.title())
-	if cv.note != "" && strings.EqualFold(cv.entity, cv.target.container) {
-		header += "  " + rightStyle.Render(cv.note)
+	header := cv.st.title.Render(cv.title())
+	if cv.note != "" && strings.EqualFold(cv.entity, cv.target.entity.topic) {
+		header += "  " + cv.st.muted.Render(cv.note)
 	}
 	data := cv.series()
 	rows, start, panelHeight := cv.layout(height)
-	chart := lipgloss.Place(width-2, panelHeight, lipgloss.Center, lipgloss.Center, rightStyle.Render("no messages in this time range"))
+	chart := lipgloss.Place(width-2, panelHeight, lipgloss.Center, lipgloss.Center, cv.st.muted.Render("no messages in this time range"))
 	if sum(data[metricIncoming])+sum(data[metricOutgoing]) > 0 {
-		chart = cv.panel(width-2, panelHeight, data, []string{metricIncoming, metricOutgoing}, []string{theme.Success, theme.Warning})
+		chart = cv.panel(width-2, panelHeight, data, []string{metricIncoming, metricOutgoing}, []string{cv.st.Success, cv.st.Warning})
 	}
 	return strings.Join([]string{
 		header,
@@ -435,8 +417,8 @@ func (cv *chartView) view(width, height int) string {
 		"",
 		fmt.Sprintf("%s   %s   %s",
 			lipgloss.NewStyle().Bold(true).Render("Messages per interval"),
-			legend(theme.Success, fmt.Sprintf("incoming %.0f total", sum(data[metricIncoming]))),
-			legend(theme.Warning, fmt.Sprintf("outgoing %.0f total", sum(data[metricOutgoing])))),
+			cv.st.legend(cv.st.Success, fmt.Sprintf("incoming %.0f total", sum(data[metricIncoming]))),
+			cv.st.legend(cv.st.Warning, fmt.Sprintf("outgoing %.0f total", sum(data[metricOutgoing])))),
 		chart,
 	}, "\n")
 }

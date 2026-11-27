@@ -1,0 +1,288 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"path"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/list"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+)
+
+var (
+	typeKey       = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "filter type"))
+	downloadKey   = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download"))
+	infoKey       = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "details"))
+	previewKey    = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "preview"))
+	openKey       = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "portal"))
+	copyKey       = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy"))
+	refreshKey    = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh"))
+	revealKey     = key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "reveal"))
+	copyValKey    = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy value"))
+	resHelp       = []key.Binding{typeKey, infoKey, openKey, copyKey, refreshKey}
+	secretHelp    = []key.Binding{revealKey, copyValKey, openKey}
+	portalHelp    = []key.Binding{openKey}
+	blobHelp      = []key.Binding{previewKey, downloadKey, openKey, copyKey, refreshKey}
+	cursorUpKey   = list.DefaultKeyMap().CursorUp
+	cursorDownKey = list.DefaultKeyMap().CursorDown
+)
+
+type delegate struct {
+	list.DefaultDelegate
+	muted    lipgloss.Style
+	counts   map[string]string
+	revealed map[string]string
+}
+
+func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
+	right := ""
+	if it, ok := li.(item); ok {
+		right = it.right
+		switch it.kind {
+		case kindContainer, kindFolder:
+			right = d.counts[it.blob.key()]
+		case kindSecret, kindSetting:
+			right = maskedValue
+			if v, ok := d.revealed[it.key()]; ok {
+				right = ansi.Truncate(strings.Join(strings.Fields(v), " "), m.Width()/2, "…")
+			}
+		}
+		if right != "" {
+			it.title = ansi.Truncate(it.title, m.Width()-rowIndent-lipgloss.Width(it.icon+"  ")-lipgloss.Width(right)-2, "…")
+			li = it
+		}
+	}
+	var b strings.Builder
+	d.DefaultDelegate.Render(&b, m, index, li)
+	lines := strings.Split(b.String(), "\n")
+	if gap := m.Width() - lipgloss.Width(lines[0]) - lipgloss.Width(right) - 1; right != "" && gap > 0 {
+		lines[0] += strings.Repeat(" ", gap) + d.muted.Render(right)
+	}
+	fmt.Fprint(w, strings.Join(lines, "\n"))
+}
+
+func (m model) newList(items []list.Item, title string, help ...key.Binding) list.Model {
+	d := list.NewDefaultDelegate()
+	l := list.New(items, d, m.width, m.listHeight())
+	styleList(m.st, &l, &d)
+	l.SetDelegate(delegate{DefaultDelegate: d, muted: m.st.muted, counts: m.counts, revealed: m.revealed})
+	l.Title = title
+	l.Filter = fuzzyFilter
+	l.KeyMap.CursorUp.SetEnabled(false)
+	l.KeyMap.CursorDown.SetEnabled(false)
+	l.AdditionalShortHelpKeys = func() []key.Binding { return help }
+	return l
+}
+
+func selectedKey(l list.Model) string {
+	if it, ok := l.SelectedItem().(item); ok {
+		return it.key()
+	}
+	return ""
+}
+
+func selectKey(l *list.Model, key string) bool {
+	for i, li := range l.VisibleItems() {
+		if it, ok := li.(item); ok && it.key() == key {
+			l.Select(i)
+			return true
+		}
+	}
+	return false
+}
+
+func fuzzyFilter(term string, targets []string) []list.Rank {
+	words := strings.Fields(strings.ToLower(term))
+	var ranks []list.Rank
+	for i, t := range targets {
+		if idx, ok := matchWords(strings.ToLower(t), words); ok {
+			ranks = append(ranks, list.Rank{Index: i, MatchedIndexes: idx})
+		}
+	}
+	return ranks
+}
+
+func matchWords(target string, words []string) ([]int, bool) {
+	var idx []int
+	for _, w := range words {
+		p := strings.Index(target, w)
+		if p < 0 {
+			return nil, false
+		}
+		start := utf8.RuneCountInString(target[:p])
+		for j := range utf8.RuneCountInString(w) {
+			idx = append(idx, start+j)
+		}
+	}
+	slices.Sort(idx)
+	return slices.Compact(idx), true
+}
+
+func setItemsNow(l *list.Model, items []list.Item) {
+	if cmd := l.SetItems(items); cmd != nil {
+		*l, _ = l.Update(cmd())
+	}
+}
+
+func crumbFor(b blobRef) string {
+	switch {
+	case b.container == "":
+		return b.account
+	case b.path == "":
+		return b.container
+	}
+	return path.Base(b.path) + "/"
+}
+
+func rowAt(l list.Model, y int) (int, bool) {
+	if l.ShowTitle() || (l.ShowFilter() && l.FilteringEnabled()) {
+		y -= l.Styles.TitleBar.GetVerticalFrameSize() + 1
+	}
+	if l.ShowStatusBar() {
+		y -= l.Styles.StatusBar.GetVerticalFrameSize() + 1
+	}
+	d := list.NewDefaultDelegate()
+	slot := d.Height() + d.Spacing()
+	if y < 0 || y%slot >= d.Height() || y/slot >= l.Paginator.PerPage {
+		return 0, false
+	}
+	i := l.Paginator.Page*l.Paginator.PerPage + y/slot
+	return i, i < len(l.VisibleItems())
+}
+
+func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
+	it, selected := top.list.SelectedItem().(item)
+	switch msg.String() {
+	case "v":
+		if selected && !m.loading && (it.kind == kindSecret || it.kind == kindSetting) {
+			return m.reveal(it)
+		}
+	case "p":
+		if selected && !m.loading && it.kind == kindBlob {
+			return m.runCached("preview|"+it.key(), m.preview(it))
+		}
+	case "r":
+		if m.loading {
+			return m, nil
+		}
+		m.err, m.info = nil, ""
+		if top.feed != nil {
+			clear(m.counts)
+			top.restore = selectedKey(top.list)
+			return m, background(top.feed.refresh())
+		}
+		if len(m.stack) <= 2 && !m.resourcesLoading {
+			m.loading, m.resourcesLoading = true, true
+			return m, m.loadAll(true)
+		}
+	case "t":
+		if top.crumb == "type filter" {
+			m.stack = m.stack[:len(m.stack)-1]
+			m.err = nil
+			return m, nil
+		}
+		if len(m.stack) == 2 && !m.loading {
+			m.stack = append(m.stack, level{list: m.newList(rows(m.typeChoices()), "Filter "+m.subscriptionName+" by type"), crumb: "type filter"})
+			return m, nil
+		}
+	case "i":
+		if selected && !m.loading && it.kind.isResource() {
+			return m.runCached("details|"+it.key(), m.details(it))
+		}
+		if selected && !m.loading && it.kind == kindBlob {
+			return m.runCached("props|"+it.key(), m.properties(it))
+		}
+	case "enter":
+		return m.enter(it, selected)
+	}
+	switch {
+	case key.Matches(msg, cursorUpKey):
+		top.list.CursorUp()
+		return m, nil
+	case key.Matches(msg, cursorDownKey):
+		top.list.CursorDown()
+		return m, nil
+	}
+	var cmd tea.Cmd
+	top.list, cmd = top.list.Update(msg)
+	return m, cmd
+}
+
+func (m model) reveal(it item) (model, tea.Cmd) {
+	if _, shown := m.revealed[it.key()]; shown {
+		delete(m.revealed, it.key())
+		return m, nil
+	}
+	if it.kind == kindSetting {
+		m.revealed[it.key()] = it.site.value
+		return m, nil
+	}
+	return m.run(m.secret(it, "reveal"))
+}
+
+func (m model) enter(it item, ok bool) (model, tea.Cmd) {
+	if m.loading {
+		return m, nil
+	}
+	m.info = ""
+	if !ok {
+		return m, nil
+	}
+	if it.kind == kindTypeChoice {
+		return m.applyTypeFilter(it.typ)
+	}
+	if it.kind == kindSubscription || it.kind == kindAllResources {
+		m.subscription, m.subscriptionName, m.typeFilter = it.subscription, it.title, ""
+		if m.resources == nil {
+			m.pending = &it
+			m.loading = true
+			m.err = nil
+			return m, nil
+		}
+	}
+	if j := m.open(it); j != nil {
+		return m.runCached(openCacheKey(it), j)
+	}
+	return m, nil
+}
+
+func (m model) updateList(msg tea.Msg) (model, tea.Cmd) {
+	top := m.top()
+	switch mm := msg.(type) {
+	case tea.MouseWheelMsg:
+		switch mm.Button {
+		case tea.MouseWheelUp:
+			top.list.CursorUp()
+		case tea.MouseWheelDown:
+			top.list.CursorDown()
+		}
+		return m, nil
+	case tea.MouseClickMsg:
+		return m.click(mm, top)
+	}
+	var cmd tea.Cmd
+	top.list, cmd = top.list.Update(msg)
+	return m, cmd
+}
+
+func (m model) click(mm tea.MouseClickMsg, top *level) (model, tea.Cmd) {
+	idx, ok := rowAt(top.list, mm.Y-1)
+	if mm.Button != tea.MouseLeft || !ok || top.list.FilterState() == list.Filtering {
+		return m, nil
+	}
+	double := idx == m.lastClickIdx && time.Since(m.lastClick) < doubleClick
+	top.list.Select(idx)
+	m.lastClick, m.lastClickIdx = time.Now(), idx
+	if double {
+		m.lastClick = time.Time{}
+		return m.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	return m, nil
+}

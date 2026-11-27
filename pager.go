@@ -15,13 +15,12 @@ import (
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/formatters"
 	"github.com/alecthomas/chroma/v2/lexers"
-	"github.com/alecthomas/chroma/v2/styles"
+	chromastyles "github.com/alecthomas/chroma/v2/styles"
 	"github.com/charmbracelet/x/ansi"
 )
 
-var gutterStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-
 type pager struct {
+	st        styles
 	vp        viewport.Model
 	input     textinput.Model
 	header    string
@@ -32,26 +31,38 @@ type pager struct {
 	matches   int
 }
 
-func newPager(header, content string, width, height int) *pager {
-	content = strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\t", "    ")
+func newPager(st styles, header, content string, width, height int) *pager {
 	vp := viewport.New(viewport.WithWidth(width), viewport.WithHeight(height))
-	vp.SetContent(content)
-	vp.HighlightStyle = lipgloss.NewStyle().Background(col(theme.Highlight))
-	vp.SelectedHighlightStyle = lipgloss.NewStyle().Background(col(theme.Selected)).Foreground(col(theme.TitleFG))
-	p := &pager{vp: vp, input: textinput.New(), header: header, gutter: lineNumbers(strings.Count(content, "\n") + 1), numbers: true}
+	vp.HighlightStyle = lipgloss.NewStyle().Background(col(st.Highlight))
+	vp.SelectedHighlightStyle = lipgloss.NewStyle().Background(col(st.Selected)).Foreground(col(st.TitleFG))
+	p := &pager{st: st, vp: vp, input: textinput.New(), numbers: true}
 	p.input.Prompt = "/"
-	p.vp.LeftGutterFunc = p.gutter
+	p.setContent(header, content)
 	return p
 }
 
-func lineNumbers(total int) viewport.GutterFunc {
+func (p *pager) setContent(header, content string) {
+	content = strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\t", "    ")
+	p.header = header
+	p.vp.SetContent(content)
+	p.gutter = lineNumbers(p.st.muted, strings.Count(content, "\n")+1)
+	p.vp.LeftGutterFunc = viewport.NoGutter
+	if p.numbers {
+		p.vp.LeftGutterFunc = p.gutter
+	}
+	if p.query != "" {
+		p.search(p.query)
+	}
+}
+
+func lineNumbers(style lipgloss.Style, total int) viewport.GutterFunc {
 	width := len(strconv.Itoa(total))
-	blank := gutterStyle.Render(strings.Repeat(" ", width) + " │ ")
+	blank := style.Render(strings.Repeat(" ", width) + " │ ")
 	return func(c viewport.GutterContext) string {
 		if c.Soft || c.Index >= c.TotalLines {
 			return blank
 		}
-		return gutterStyle.Render(fmt.Sprintf("%*d │ ", width, c.Index+1))
+		return style.Render(fmt.Sprintf("%*d │ ", width, c.Index+1))
 	}
 }
 
@@ -72,20 +83,7 @@ func (p *pager) update(msg tea.Msg) tea.Cmd {
 		return cmd
 	}
 	if p.searching {
-		switch key.String() {
-		case "enter":
-			p.searching = false
-			p.input.Blur()
-			p.search(p.input.Value())
-			return nil
-		case "esc":
-			p.searching = false
-			p.input.Blur()
-			return nil
-		}
-		var cmd tea.Cmd
-		p.input, cmd = p.input.Update(msg)
-		return cmd
+		return p.searchKey(key)
 	}
 	switch key.String() {
 	case "/":
@@ -117,6 +115,23 @@ func (p *pager) update(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+func (p *pager) searchKey(key tea.KeyPressMsg) tea.Cmd {
+	switch key.String() {
+	case "enter":
+		p.searching = false
+		p.input.Blur()
+		p.search(p.input.Value())
+		return nil
+	case "esc":
+		p.searching = false
+		p.input.Blur()
+		return nil
+	}
+	var cmd tea.Cmd
+	p.input, cmd = p.input.Update(key)
+	return cmd
+}
+
 func (p *pager) search(query string) {
 	p.clearSearch()
 	if query == "" {
@@ -135,7 +150,7 @@ func (p *pager) clearSearch() {
 }
 
 func (p *pager) view(title string) string {
-	return titleStyle.Render(title) + "  " + rightStyle.Render(p.header) + "\n\n" + p.vp.View()
+	return p.st.title.Render(title) + "  " + p.st.muted.Render(p.header) + "\n\n" + p.vp.View()
 }
 
 func (p *pager) status() string {
@@ -143,9 +158,9 @@ func (p *pager) status() string {
 	case p.searching:
 		return p.input.View()
 	case p.query != "":
-		return rightStyle.Render(fmt.Sprintf("%d matches for %q · n/N next/prev · esc clear", p.matches, p.query))
+		return p.st.muted.Render(fmt.Sprintf("%d matches for %q · n/N next/prev · esc clear", p.matches, p.query))
 	}
-	return rightStyle.Render("/ search · n/N · w wrap · l lines · ←/→ · g/G · o portal · y copy · esc back")
+	return p.st.muted.Render("/ search · n/N · w wrap · l lines · ←/→ · g/G · o portal · y copy · esc back")
 }
 
 func ansiMatches(raw, query string) [][]int {
@@ -180,10 +195,10 @@ func ansiMatches(raw, query string) [][]int {
 	return matches
 }
 
-func highlight(content, filename, contentType string, width int) string {
+func highlight(st styles, content, filename, contentType string, width int) string {
 	mime := strings.TrimSpace(strings.Split(contentType, ";")[0])
 	if strings.EqualFold(path.Ext(filename), ".md") || strings.Contains(mime, "markdown") {
-		if r, err := glamour.NewTermRenderer(glamour.WithStandardStyle(theme.markdown), glamour.WithWordWrap(width-10)); err == nil {
+		if r, err := glamour.NewTermRenderer(glamour.WithStandardStyle(st.markdown), glamour.WithWordWrap(width-10)); err == nil {
 			if out, err := r.Render(content); err == nil {
 				return out
 			}
@@ -204,7 +219,7 @@ func highlight(content, filename, contentType string, width int) string {
 		return content
 	}
 	var b strings.Builder
-	if err := formatters.Get(cmp.Or(theme.formatter, "terminal16m")).Format(&b, styles.Get(theme.syntax), tokens); err != nil {
+	if err := formatters.Get(cmp.Or(st.formatter, "terminal16m")).Format(&b, chromastyles.Get(st.syntax), tokens); err != nil {
 		return content
 	}
 	return b.String()
