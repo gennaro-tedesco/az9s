@@ -507,10 +507,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 func (m model) resize(msg tea.WindowSizeMsg) model {
 	m.width, m.height = msg.Width, msg.Height
 	for i := range m.stack {
-		m.stack[i].list.SetSize(m.width, m.listHeight())
-		if d := m.stack[i].detail; d != nil {
-			d.setSize(m.width, m.listHeight()-2)
-		}
+		m.stack[i] = m.sized(m.stack[i])
 	}
 	return m
 }
