@@ -1132,6 +1132,11 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				return m, m.loadAll(true)
 			}
 		case "t":
+			if top.crumb == "type filter" {
+				m.stack = m.stack[:len(m.stack)-1]
+				m.err = nil
+				return m, nil
+			}
 			if len(m.stack) == 2 && !m.loading {
 				m.stack = append(m.stack, level{list: m.newList(m.typeChoices(), "Filter "+m.subscriptionName+" by type"), crumb: "type filter"})
 				return m, nil
