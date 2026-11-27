@@ -22,20 +22,30 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/pkg/browser"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
 	prefetchThreshold = 20
 	rowIndent         = 2
 	infoTimeout       = 3 * time.Second
+	doubleClick       = 400 * time.Millisecond
 )
 
 type loadedMsg struct {
-	title     string
-	crumb     string
-	help      []key.Binding
-	items     []list.Item
+	title string
+	crumb string
+	help  []key.Binding
+	items []list.Item
+	err   error
+}
+
+type subsMsg struct {
+	items   []list.Item
+	refresh bool
+	err     error
+}
+
+type resourcesMsg struct {
 	resources map[string][]list.Item
 	refresh   bool
 	err       error
@@ -217,26 +227,28 @@ func crumbFor(src *source) string {
 }
 
 var (
-	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
-	infoStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
-	rightStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-	titleStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Padding(0, 1)
-	crumbStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Padding(0, 1)
-	warnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Bold(true)
-	typeKey     = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "filter type"))
-	downloadKey = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download"))
-	infoKey     = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "details"))
-	previewKey  = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "preview"))
-	openKey     = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "portal"))
-	copyKey     = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy"))
-	refreshKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh"))
-	revealKey   = key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "reveal"))
-	copyValKey  = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy value"))
-	resHelp     = []key.Binding{typeKey, infoKey, openKey, copyKey, refreshKey}
-	secretHelp  = []key.Binding{revealKey, copyValKey, openKey}
-	chartKey    = key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "chart"))
-	sbHelp      = []key.Binding{chartKey, openKey}
-	portalHelp  = []key.Binding{openKey}
+	errStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	infoStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
+	rightStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Padding(0, 1)
+	crumbStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Padding(0, 1)
+	warnStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Bold(true)
+	typeKey       = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "filter type"))
+	downloadKey   = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download"))
+	infoKey       = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "details"))
+	previewKey    = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "preview"))
+	openKey       = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "portal"))
+	copyKey       = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy"))
+	refreshKey    = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh"))
+	revealKey     = key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "reveal"))
+	copyValKey    = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy value"))
+	resHelp       = []key.Binding{typeKey, infoKey, openKey, copyKey, refreshKey}
+	secretHelp    = []key.Binding{revealKey, copyValKey, openKey}
+	chartKey      = key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "chart"))
+	sbHelp        = []key.Binding{chartKey, openKey}
+	portalHelp    = []key.Binding{openKey}
+	cursorUpKey   = list.DefaultKeyMap().CursorUp
+	cursorDownKey = list.DefaultKeyMap().CursorDown
 )
 
 type delegate struct {
@@ -275,7 +287,10 @@ func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 type model struct {
 	az               *azure
 	stack            []level
+	subs             []list.Item
 	resources        map[string][]list.Item
+	resourcesLoading bool
+	pending          *item
 	subNames         map[string]string
 	counts           map[string]string
 	revealed         map[string]string
@@ -289,6 +304,8 @@ type model struct {
 	err              error
 	info             string
 	infoID           int
+	lastClick        time.Time
+	lastClickIdx     int
 	width            int
 	height           int
 }
@@ -303,7 +320,7 @@ func (m *model) flash(text string) tea.Cmd {
 func newModel(az *azure) model {
 	sp := spinner.New(spinner.WithStyle(lipgloss.NewStyle().Foreground(col(theme.Accent))))
 	bar := progress.New(progress.WithWidth(24), progress.WithColors(col(theme.AccentDim), col(theme.Accent)))
-	return model{az: az, spinner: sp, bar: bar, counts: map[string]string{}, revealed: map[string]string{}, loading: true}
+	return model{az: az, spinner: sp, bar: bar, counts: map[string]string{}, revealed: map[string]string{}, loading: true, resourcesLoading: true}
 }
 
 func (m model) newList(items []list.Item, title string, help ...key.Binding) list.Model {
@@ -313,6 +330,8 @@ func (m model) newList(items []list.Item, title string, help ...key.Binding) lis
 	l.SetDelegate(delegate{DefaultDelegate: d, counts: m.counts, revealed: m.revealed})
 	l.Title = title
 	l.Filter = fuzzyFilter
+	l.KeyMap.CursorUp.SetEnabled(false)
+	l.KeyMap.CursorDown.SetEnabled(false)
 	l.AdditionalShortHelpKeys = func() []key.Binding { return help }
 	return l
 }
@@ -338,23 +357,16 @@ func (m model) secret(it item, action string) tea.Cmd {
 }
 
 func (m model) loadAll(refresh bool) tea.Cmd {
-	return func() tea.Msg {
-		var subs []list.Item
-		var resources map[string][]list.Item
-		g, ctx := errgroup.WithContext(context.Background())
-		g.Go(func() (err error) {
-			subs, err = m.az.subscriptions(ctx)
-			return err
-		})
-		g.Go(func() (err error) {
-			resources, err = m.az.allResources(ctx)
-			return err
-		})
-		if err := g.Wait(); err != nil {
-			return loadedMsg{err: err, refresh: refresh}
-		}
-		return loadedMsg{title: "Subscriptions", items: subs, resources: resources, refresh: refresh}
-	}
+	return tea.Batch(
+		func() tea.Msg {
+			subs, err := m.az.subscriptions(context.Background())
+			return subsMsg{items: subs, refresh: refresh, err: err}
+		},
+		func() tea.Msg {
+			resources, err := m.az.allResources(context.Background())
+			return resourcesMsg{resources: resources, refresh: refresh, err: err}
+		},
+	)
 }
 
 func (m model) fetch(src *source, title string, push, reset bool) tea.Cmd {
@@ -480,13 +492,23 @@ func (m model) Init() tea.Cmd {
 	return tea.Batch(m.spinner.Tick, m.loadAll(false))
 }
 
-func (m model) subscriptionItems(subs []list.Item) []list.Item {
+func (m model) subscriptionItems() []list.Item {
+	all := item{kind: kindAllResources, icon: iconAll, title: "All resources", desc: "loading resources…", subscription: allSubscriptions}
+	if m.resources == nil {
+		return append([]list.Item{all}, m.subs...)
+	}
 	total := 0
 	for _, r := range m.resources {
 		total += len(r)
 	}
-	all := item{kind: kindAllResources, icon: iconAll, title: "All resources", desc: fmt.Sprintf("%d resources across %d subscriptions", total, len(subs)), subscription: allSubscriptions}
-	return append([]list.Item{all}, subs...)
+	all.desc = fmt.Sprintf("%d resources across %d subscriptions", total, len(m.subs))
+	items := []list.Item{all}
+	for _, s := range m.subs {
+		it := s.(item)
+		it.right = fmt.Sprintf("%d resources", len(m.resources[it.subscription]))
+		items = append(items, it)
+	}
+	return items
 }
 
 func (m model) resourcesFor(sub, typ string) []list.Item {
@@ -638,6 +660,22 @@ func (m model) copyTarget(it item) string {
 	return it.id
 }
 
+func rowAt(l list.Model, y int) (int, bool) {
+	if l.ShowTitle() || (l.ShowFilter() && l.FilteringEnabled()) {
+		y -= l.Styles.TitleBar.GetVerticalFrameSize() + 1
+	}
+	if l.ShowStatusBar() {
+		y -= l.Styles.StatusBar.GetVerticalFrameSize() + 1
+	}
+	d := list.NewDefaultDelegate()
+	slot := d.Height() + d.Spacing()
+	if y < 0 || y%slot >= d.Height() || y/slot >= l.Paginator.PerPage {
+		return 0, false
+	}
+	i := l.Paginator.Page*l.Paginator.PerPage + y/slot
+	return i, i < len(l.VisibleItems())
+}
+
 func (m model) listHeight() int {
 	return m.height - 2
 }
@@ -672,6 +710,11 @@ func (m model) after() tea.Cmd {
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
+	if m.err == nil && next.err != nil && len(next.stack) > 0 {
+		next.infoID++
+		id := next.infoID
+		cmd = tea.Batch(cmd, tea.Tick(infoTimeout, func(time.Time) tea.Msg { return clearInfoMsg{id: id} }))
+	}
 	return next, tea.Batch(cmd, next.after())
 }
 
@@ -692,31 +735,55 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			m.err = msg.err
 			return m, nil
 		}
-		if msg.resources != nil {
-			m.resources = msg.resources
-			m.subNames = map[string]string{}
-			for _, s := range msg.items {
-				m.subNames[s.(item).subscription] = s.(item).title
-			}
-			subs := m.subscriptionItems(msg.items)
-			if msg.refresh {
-				cmds := []tea.Cmd{m.flash("refreshed")}
-				for i, items := range [][]list.Item{subs, m.resourcesFor(m.subscription, m.typeFilter)} {
-					if i >= len(m.stack) || m.stack[i].src != nil || m.stack[i].detail != nil {
-						break
-					}
-					l := &m.stack[i].list
-					current := selectedKey(*l)
-					cmds = append(cmds, l.SetItems(items))
-					selectKey(l, current)
-				}
-				return m, tea.Batch(cmds...)
-			}
-			m.stack = append(m.stack, level{list: m.newList(subs, msg.title, refreshKey, openKey, copyKey), title: msg.title, crumb: msg.title})
-			return m, nil
-		}
 		m.stack = append(m.stack, level{list: m.newList(msg.items, msg.title, msg.help...), title: msg.title, crumb: msg.crumb})
 		return m, nil
+	case subsMsg:
+		m.loading = m.pending != nil
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		m.subs = msg.items
+		m.subNames = map[string]string{}
+		for _, s := range msg.items {
+			m.subNames[s.(item).subscription] = s.(item).title
+		}
+		if msg.refresh && len(m.stack) > 0 {
+			l := &m.stack[0].list
+			current := selectedKey(*l)
+			cmd := l.SetItems(m.subscriptionItems())
+			selectKey(l, current)
+			return m, cmd
+		}
+		m.stack = append(m.stack, level{list: m.newList(m.subscriptionItems(), "Subscriptions", refreshKey, openKey, copyKey), title: "Subscriptions", crumb: "Subscriptions"})
+		return m, nil
+	case resourcesMsg:
+		m.resourcesLoading = false
+		if msg.err != nil {
+			m.err = msg.err
+			m.pending = nil
+			m.loading = false
+			return m, nil
+		}
+		m.resources = msg.resources
+		var cmds []tea.Cmd
+		if msg.refresh {
+			cmds = append(cmds, m.flash("refreshed"))
+		}
+		for i, items := range [][]list.Item{m.subscriptionItems(), m.resourcesFor(m.subscription, m.typeFilter)} {
+			if i >= len(m.stack) || m.stack[i].src != nil || m.stack[i].detail != nil || (i > 0 && !msg.refresh) {
+				break
+			}
+			l := &m.stack[i].list
+			current := selectedKey(*l)
+			cmds = append(cmds, l.SetItems(items))
+			selectKey(l, current)
+		}
+		if m.pending != nil {
+			cmds = append(cmds, m.open(*m.pending))
+			m.pending = nil
+		}
+		return m, tea.Batch(cmds...)
 	case pagerMsg:
 		m.loading = false
 		content := msg.content
@@ -878,8 +945,8 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		cmd := m.flash(msg.info)
 		return m, cmd
 	case clearInfoMsg:
-		if msg.id == m.infoID {
-			m.info = ""
+		if msg.id == m.infoID && len(m.stack) > 0 {
+			m.info, m.err = "", nil
 		}
 		return m, nil
 	case spinner.TickMsg:
@@ -1060,8 +1127,9 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 				clear(m.counts)
 				return m, m.reload(top)
 			}
-			if len(m.stack) <= 2 {
+			if len(m.stack) <= 2 && !m.resourcesLoading {
 				m.loading = true
+				m.resourcesLoading = true
 				return m, m.loadAll(true)
 			}
 		case "t":
@@ -1096,6 +1164,12 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 			}
 			if it.kind == kindSubscription || it.kind == kindAllResources {
 				m.subscription, m.subscriptionName, m.typeFilter = it.subscription, it.title, ""
+				if m.resources == nil {
+					m.pending = &it
+					m.loading = true
+					m.err = nil
+					return m, nil
+				}
 			}
 			if cmd := m.open(it); cmd != nil {
 				m.loading = true
@@ -1111,6 +1185,41 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 	top := &m.stack[len(m.stack)-1]
 	if top.detail != nil {
 		return m, top.detail.update(msg)
+	}
+	if top.chart == nil {
+		switch mm := msg.(type) {
+		case tea.MouseWheelMsg:
+			switch mm.Button {
+			case tea.MouseWheelUp:
+				top.list.CursorUp()
+			case tea.MouseWheelDown:
+				top.list.CursorDown()
+			}
+			return m, nil
+		case tea.MouseClickMsg:
+			idx, ok := rowAt(top.list, mm.Y-1)
+			if mm.Button != tea.MouseLeft || !ok || top.list.FilterState() == list.Filtering {
+				return m, nil
+			}
+			double := idx == m.lastClickIdx && time.Since(m.lastClick) < doubleClick
+			top.list.Select(idx)
+			m.lastClick, m.lastClickIdx = time.Now(), idx
+			if double {
+				m.lastClick = time.Time{}
+				return m.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+			}
+			return m, nil
+		}
+	}
+	if kp, ok := msg.(tea.KeyPressMsg); ok && top.list.FilterState() != list.Filtering {
+		switch {
+		case key.Matches(kp, cursorUpKey):
+			top.list.CursorUp()
+			return m, nil
+		case key.Matches(kp, cursorDownKey):
+			top.list.CursorDown()
+			return m, nil
+		}
 	}
 	var cmd tea.Cmd
 	top.list, cmd = top.list.Update(msg)
@@ -1151,8 +1260,12 @@ func (m model) View() tea.View {
 		status = m.dlStatus()
 	case loadingMore != "" && !m.loading && m.err == nil:
 		status = m.spinner.View() + loadingMore
+	case m.pending != nil:
+		status = m.spinner.View() + " loading resources…"
 	case m.loading || fetching:
 		status = m.spinner.View() + " loading…"
+	case m.resourcesLoading && m.err == nil:
+		status = m.spinner.View() + " loading resources…"
 	case m.err != nil:
 		status = errStyle.Render("error: " + shortError(m.err))
 	case m.info != "":
@@ -1166,5 +1279,6 @@ func (m model) View() tea.View {
 	}
 	v := tea.NewView(m.breadcrumb() + "\n" + content + "\n" + ansi.Truncate(status, m.width, "…"))
 	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
 	return v
 }
