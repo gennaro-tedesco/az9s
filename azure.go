@@ -89,11 +89,11 @@ func (c *cachedCredential) GetToken(ctx context.Context, opts policy.TokenReques
 func (az *azure) warmTokens(ctx context.Context, tenants []string) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		az.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{storageScope}, EnableCAE: true})
+		_, _ = az.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{storageScope}, EnableCAE: true})
 	})
 	for _, tenant := range tenants {
 		wg.Go(func() {
-			az.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{vaultScope}, TenantID: tenant, EnableCAE: true})
+			_, _ = az.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{vaultScope}, TenantID: tenant, EnableCAE: true})
 		})
 	}
 	wg.Wait()
