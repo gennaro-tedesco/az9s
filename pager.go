@@ -157,10 +157,8 @@ func (p *pager) status() string {
 	switch {
 	case p.searching:
 		return p.input.View()
-	case p.query != "":
-		return p.st.muted.Render(fmt.Sprintf("%d matches for %q", p.matches, p.query))
 	}
-	return p.st.muted.Render(helpHint)
+	return p.st.muted.Render(fmt.Sprintf("%d matches for %q", p.matches, p.query))
 }
 
 func ansiMatches(raw, query string) [][]int {

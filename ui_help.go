@@ -1,5 +1,7 @@
 package main
 
+import "strings"
+
 const (
 	helpCrumb = "help"
 	helpHint  = "? help"
@@ -77,6 +79,58 @@ const helpText = "# az9s\n\n" +
 	"## Configuration\n\n" +
 	"Run `az9s --theme` to list themes and `az9s --theme <name>` to set one. " +
 	"Settings live in `~/.config/az9s/config.toml` (or `$XDG_CONFIG_HOME/az9s/config.toml`); `AZ9S_THEME` overrides the theme for one run.\n"
+
+func (m model) hints() string {
+	if len(m.stack) == 0 {
+		return helpHint
+	}
+	top := m.top()
+	it, selected := m.selected()
+	var keys []string
+	switch {
+	case top.detail != nil:
+		keys = append(keys, "/ search", "w wrap", "l lines")
+	case top.chart != nil:
+		keys = append(keys, "tab panel", "←/→ earlier/later")
+	default:
+		if top.view == viewResources {
+			keys = append(keys, "t type", "T tag")
+		}
+		switch {
+		case selected && it.kind == kindBlob:
+			keys = append(keys, "p preview", "i properties")
+		case selected && it.kind.isResource():
+			keys = append(keys, "i details")
+		case selected && (it.kind == kindSecret || it.kind == kindSetting):
+			keys = append(keys, "v reveal")
+		}
+		if selected && downloadable(it) {
+			keys = append(keys, "d download")
+		}
+	}
+	if selected && it.id != "" {
+		keys = append(keys, "o portal")
+	}
+	if selected {
+		if hint := copyHint(m, it); hint != "" {
+			keys = append(keys, hint)
+		}
+	}
+	return strings.Join(append(keys, helpHint), " · ")
+}
+
+func copyHint(m model, it item) string {
+	switch {
+	case it.kind == kindSecret || it.kind == kindSetting:
+		return "y copy value"
+	case downloadable(it):
+		return "y copy URL"
+	}
+	if text, _ := m.copyTarget(it); text != "" {
+		return "y copy ID"
+	}
+	return ""
+}
 
 func (m model) toggleHelp(top *level) model {
 	if top.crumb == helpCrumb {

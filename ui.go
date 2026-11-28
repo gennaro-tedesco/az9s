@@ -716,10 +716,8 @@ func (m model) status(detail *pager, chart *chartView, fetching bool, loadingMor
 		return m.st.err.Render("error: " + shortError(m.err))
 	case m.info != "":
 		return m.st.info.Render(m.info)
-	case detail != nil:
+	case detail != nil && detail.query != "":
 		return detail.status()
-	case chart != nil:
-		return m.st.muted.Render(helpHint)
 	}
-	return m.st.muted.Render(helpHint)
+	return m.st.muted.Render(m.hints())
 }

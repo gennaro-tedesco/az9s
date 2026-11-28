@@ -2,7 +2,6 @@ package main
 
 import (
 	"slices"
-	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -11,10 +10,10 @@ import (
 
 func testResources() []item {
 	return []item{
-		{kind: kindKeyVault, title: "kv-pay", typ: "microsoft.keyvault/vaults", group: "rg-pay", subscription: "s1", tags: []string{"env=prod", "team=pay"}},
-		{kind: kindResource, title: "law-shared", typ: "microsoft.operationalinsights/workspaces", group: "rg-shared", subscription: "s1", tags: []string{"env=prod"}},
-		{kind: kindServiceBus, title: "sb-pay", typ: "microsoft.servicebus/namespaces", group: "RG-PAY", subscription: "s1", tags: []string{"env=dev"}},
-		{kind: kindKeyVault, title: "kv-shared", typ: "Microsoft.KeyVault/vaults", group: "rg-shared", subscription: "s1"},
+		{kind: kindKeyVault, id: "/r/kv-pay", title: "kv-pay", typ: "microsoft.keyvault/vaults", group: "rg-pay", subscription: "s1", tags: []string{"env=prod", "team=pay"}},
+		{kind: kindResource, id: "/r/law-shared", title: "law-shared", typ: "microsoft.operationalinsights/workspaces", group: "rg-shared", subscription: "s1", tags: []string{"env=prod"}},
+		{kind: kindServiceBus, id: "/r/sb-pay", title: "sb-pay", typ: "microsoft.servicebus/namespaces", group: "RG-PAY", subscription: "s1", tags: []string{"env=dev"}},
+		{kind: kindKeyVault, id: "/r/kv-shared", title: "kv-shared", typ: "Microsoft.KeyVault/vaults", group: "rg-shared", subscription: "s1"},
 	}
 }
 
@@ -216,20 +215,45 @@ func TestPagingKeysHaveNoLetterAliases(t *testing.T) {
 	}
 }
 
-func TestFooterShowsOnlyHelpHint(t *testing.T) {
-	m := openRow(t, homeModel(), "sub")
-	lines := strings.Split(ansi.Strip(m.View().Content), "\n")
-	if got := strings.TrimSpace(lines[len(lines)-1]); got != helpHint {
-		t.Fatalf("footer %q", got)
+func footer(m model) string {
+	return ansi.Strip(m.status(m.top().detail, m.top().chart, false, ""))
+}
+
+func TestFooterHintsFollowSelectedRow(t *testing.T) {
+	m := homeModel()
+	if got := footer(m); got != "? help" {
+		t.Fatalf("home on All resources: %q", got)
 	}
-	if strings.Contains(ansi.Strip(m.View().Content), "filter type") || m.top().list.ShowHelp() {
-		t.Fatal("list key legend still shown")
+	m = openRow(t, m, "sub")
+	m.top().list.Select(1)
+	if got := footer(m); got != "o portal · y copy ID · ? help" {
+		t.Fatalf("resource group row: %q", got)
+	}
+	m = openRow(t, m, "rg-pay")
+	if got := footer(m); got != "t type · T tag · i details · o portal · y copy ID · ? help" {
+		t.Fatalf("resource row: %q", got)
+	}
+	m = press(m, 't')
+	if got := footer(m); got != "? help" {
+		t.Fatalf("type picker: %q", got)
+	}
+	m = press(press(m, 't'), '?')
+	if got := footer(m); got != "/ search · w wrap · l lines · ? help" || m.top().detail.numbers {
+		t.Fatalf("help page: %q", got)
 	}
 	m = press(m, '?')
-	if m.top().detail.numbers {
-		t.Fatal("pager shows line numbers by default")
+	m.stack = append(m.stack, level{list: m.newList(rows([]item{
+		{kind: kindBlob, title: "a.json", blob: blobRef{account: "st", container: "c", path: "a.json"}},
+		{kind: kindSecret, id: "/r/secret", title: "pw", vault: "kv"},
+	}), "mixed"), crumb: "mixed"})
+	if got := footer(m); got != "p preview · i properties · d download · y copy URL · ? help" {
+		t.Fatalf("blob row: %q", got)
 	}
-	if got := ansi.Strip(m.status(m.top().detail, nil, false, "")); got != helpHint {
-		t.Fatalf("pager footer %q", got)
+	m.top().list.Select(1)
+	if got := footer(m); got != "v reveal · o portal · y copy value · ? help" {
+		t.Fatalf("secret row: %q", got)
+	}
+	if m.top().list.ShowHelp() {
+		t.Fatal("list key legend still shown")
 	}
 }
