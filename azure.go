@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -244,7 +245,7 @@ func (az *azure) allResources(ctx context.Context) (map[string][]item, error) {
 		return nil, err
 	}
 	req := armresourcegraph.QueryRequest{
-		Query:   to.Ptr("Resources | order by id asc | project id, name, type, resourceGroup, location, subscriptionId"),
+		Query:   to.Ptr("Resources | order by id asc | project id, name, type, resourceGroup, location, subscriptionId, tags"),
 		Options: &armresourcegraph.QueryRequestOptions{ResultFormat: to.Ptr(armresourcegraph.ResultFormatObjectArray)},
 	}
 	bySubscription := map[string][]item{}
@@ -276,6 +277,8 @@ func (az *azure) allResources(ctx context.Context) (map[string][]item, error) {
 				typ:          typ,
 				id:           field("id"),
 				subscription: sub,
+				group:        field("resourceGroup"),
+				tags:         tagPairs(r["tags"]),
 			})
 		}
 		if resp.SkipToken == nil {
@@ -287,6 +290,16 @@ func (az *azure) allResources(ctx context.Context) (map[string][]item, error) {
 		sortItems(bySubscription[sub])
 	}
 	return bySubscription, nil
+}
+
+func tagPairs(v any) []string {
+	tags, _ := v.(map[string]any)
+	pairs := make([]string, 0, len(tags))
+	for k, val := range tags {
+		pairs = append(pairs, fmt.Sprintf("%s=%v", k, val))
+	}
+	slices.Sort(pairs)
+	return pairs
 }
 
 func (az *azure) details(ctx context.Context, id string) (string, error) {

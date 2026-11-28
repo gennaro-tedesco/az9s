@@ -30,6 +30,8 @@ const (
 	kindSetting
 	kindEventHubs
 	kindEventHub
+	kindTagChoice
+	kindResourceGroup
 )
 
 var resourceKinds = map[string]kind{
@@ -61,6 +63,8 @@ const (
 	iconEventHub     = ""
 	iconSlot         = ""
 	iconSetting      = ""
+	iconTag          = ""
+	iconGroup        = ""
 	maskedValue      = "••••••••"
 	timeLayout       = "2006-01-02 15:04"
 	productionSlot   = "production"
@@ -134,6 +138,8 @@ type item struct {
 	right        string
 	id           string
 	subscription string
+	group        string
+	tags         []string
 	tenant       string
 	vault        string
 	blob         blobRef
@@ -146,7 +152,7 @@ func (i item) Description() string { return i.desc }
 func (i item) FilterValue() string { return i.title }
 
 func (i item) key() string {
-	return fmt.Sprint(i.kind, "|", i.id, "|", i.subscription, "|", i.vault, "|", i.blob.key(), "|", i.entity, "|", i.site.name, "|", i.site.slot, "|", i.typ, "|", i.title)
+	return fmt.Sprint(i.kind, "|", i.id, "|", i.subscription, "|", i.group, "|", i.vault, "|", i.blob.key(), "|", i.entity, "|", i.site.name, "|", i.site.slot, "|", i.typ, "|", i.title)
 }
 
 type sortEntry struct {

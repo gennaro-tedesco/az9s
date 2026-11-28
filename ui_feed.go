@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 
-	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
 )
@@ -11,7 +10,6 @@ import (
 type feed struct {
 	title    string
 	crumb    string
-	help     []key.Binding
 	restart  func() pageFunc
 	next     pageFunc
 	items    []item
@@ -32,8 +30,8 @@ type feedMsg struct {
 	err   error
 }
 
-func openFeed(title, crumb string, help []key.Binding, lazy, sorted bool, restart func() pageFunc) job {
-	f := &feed{title: title, crumb: crumb, help: help, lazy: lazy, sorted: sorted, restart: restart, next: restart()}
+func openFeed(title, crumb string, lazy, sorted bool, restart func() pageFunc) job {
+	f := &feed{title: title, crumb: crumb, lazy: lazy, sorted: sorted, restart: restart, next: restart()}
 	return f.pull(true, false)
 }
 
@@ -103,7 +101,7 @@ func (m model) onFeed(msg feedMsg) (model, tea.Cmd) {
 	f.done = !msg.more
 	items := f.merge(msg.items, msg.reset)
 	if msg.push {
-		m.stack = append(m.stack, level{list: m.newList(items, f.title, f.help...), feed: f, title: f.title, crumb: f.crumb})
+		m.stack = append(m.stack, level{list: m.newList(items, f.title), feed: f, title: f.title, crumb: f.crumb})
 		return m, f.follow()
 	}
 	lv := m.feedLevel(f)

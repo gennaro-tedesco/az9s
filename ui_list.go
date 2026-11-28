@@ -17,19 +17,6 @@ import (
 )
 
 var (
-	typeKey       = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "filter type"))
-	downloadKey   = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download"))
-	infoKey       = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "details"))
-	previewKey    = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "preview"))
-	openKey       = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "portal"))
-	copyKey       = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy"))
-	refreshKey    = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh"))
-	revealKey     = key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "reveal"))
-	copyValKey    = key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy value"))
-	resHelp       = []key.Binding{typeKey, infoKey, openKey, copyKey, refreshKey}
-	secretHelp    = []key.Binding{revealKey, copyValKey, openKey}
-	portalHelp    = []key.Binding{openKey}
-	blobHelp      = []key.Binding{previewKey, downloadKey, openKey, copyKey, refreshKey}
 	cursorUpKey   = list.DefaultKeyMap().CursorUp
 	cursorDownKey = list.DefaultKeyMap().CursorDown
 )
@@ -68,7 +55,7 @@ func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 	fmt.Fprint(w, strings.Join(lines, "\n"))
 }
 
-func (m model) newList(items []list.Item, title string, help ...key.Binding) list.Model {
+func (m model) newList(items []list.Item, title string) list.Model {
 	d := list.NewDefaultDelegate()
 	l := list.New(items, d, m.width, m.listHeight())
 	styleList(m.st, &l, &d)
@@ -77,7 +64,9 @@ func (m model) newList(items []list.Item, title string, help ...key.Binding) lis
 	l.Filter = fuzzyFilter
 	l.KeyMap.CursorUp.SetEnabled(false)
 	l.KeyMap.CursorDown.SetEnabled(false)
-	l.AdditionalShortHelpKeys = func() []key.Binding { return help }
+	l.KeyMap.PrevPage.SetKeys("left", "pgup")
+	l.KeyMap.NextPage.SetKeys("right", "pgdown")
+	l.SetShowHelp(false)
 	return l
 }
 
@@ -178,7 +167,7 @@ func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 			top.restore = selectedKey(top.list)
 			return m, background(top.feed.refresh())
 		}
-		if len(m.stack) <= 2 && !m.resourcesLoading {
+		if (len(m.stack) == 1 || top.view != viewOther) && !m.resourcesLoading {
 			m.loading, m.resourcesLoading = true, true
 			return m, m.loadAll(true)
 		}
@@ -188,8 +177,18 @@ func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 			m.err = nil
 			return m, nil
 		}
-		if len(m.stack) == 2 && !m.loading {
-			m.stack = append(m.stack, level{list: m.newList(rows(m.typeChoices()), "Filter "+m.subscriptionName+" by type"), crumb: "type filter"})
+		if top.view == viewResources && !m.loading {
+			m.stack = append(m.stack, level{list: m.newList(rows(m.typeChoices()), "Filter "+m.scopeTitle()+" by type"), crumb: "type filter"})
+			return m, nil
+		}
+	case "T":
+		if top.crumb == "tag filter" {
+			m.stack = m.stack[:len(m.stack)-1]
+			m.err = nil
+			return m, nil
+		}
+		if top.view == viewResources && !m.loading {
+			m.stack = append(m.stack, level{list: m.newList(rows(m.tagChoices()), "Filter "+m.scopeTitle()+" by tag"), crumb: "tag filter"})
 			return m, nil
 		}
 	case "i":
@@ -235,11 +234,24 @@ func (m model) enter(it item, ok bool) (model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	if it.kind == kindTypeChoice {
-		return m.applyTypeFilter(it.typ)
+	switch it.kind {
+	case kindTypeChoice:
+		return m.applyFilters(it.typ, m.tagFilter)
+	case kindTagChoice:
+		return m.applyFilters(m.typeFilter, strings.Join(it.tags, ""))
+	}
+	switch it.kind {
+	case kindSubscription:
+		m.subscription, m.subscriptionName, m.group, m.typeFilter, m.tagFilter = it.subscription, it.title, "", "", ""
+	case kindAllResources:
+		m.group, m.typeFilter, m.tagFilter = "", "", ""
+		if it.subscription == allSubscriptions {
+			m.subscription, m.subscriptionName = it.subscription, it.title
+		}
+	case kindResourceGroup:
+		m.group, m.typeFilter, m.tagFilter = it.group, "", ""
 	}
 	if it.kind == kindSubscription || it.kind == kindAllResources {
-		m.subscription, m.subscriptionName, m.typeFilter = it.subscription, it.title, ""
 		if m.resources == nil {
 			m.pending = &it
 			m.loading = true

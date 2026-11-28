@@ -35,7 +35,7 @@ func newPager(st styles, header, content string, width, height int) *pager {
 	vp := viewport.New(viewport.WithWidth(width), viewport.WithHeight(height))
 	vp.HighlightStyle = lipgloss.NewStyle().Background(col(st.Highlight))
 	vp.SelectedHighlightStyle = lipgloss.NewStyle().Background(col(st.Selected)).Foreground(col(st.TitleFG))
-	p := &pager{st: st, vp: vp, input: textinput.New(), numbers: true}
+	p := &pager{st: st, vp: vp, input: textinput.New()}
 	p.input.Prompt = "/"
 	p.setContent(header, content)
 	return p
@@ -158,9 +158,9 @@ func (p *pager) status() string {
 	case p.searching:
 		return p.input.View()
 	case p.query != "":
-		return p.st.muted.Render(fmt.Sprintf("%d matches for %q · n/N next/prev · esc clear", p.matches, p.query))
+		return p.st.muted.Render(fmt.Sprintf("%d matches for %q", p.matches, p.query))
 	}
-	return p.st.muted.Render("/ search · n/N · w wrap · l lines · ←/→ · g/G · o portal · y copy · esc back")
+	return p.st.muted.Render(helpHint)
 }
 
 func ansiMatches(raw, query string) [][]int {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
@@ -72,38 +73,104 @@ func (m model) subscriptionItems() []list.Item {
 	all.desc = fmt.Sprintf("%d resources across %d subscriptions", len(m.allItems), len(m.subs))
 	items := []item{all}
 	for _, s := range m.subs {
-		s.right = fmt.Sprintf("%d resources", len(m.resources[s.subscription]))
+		s.right = fmt.Sprintf("%d resource groups", len(groupItems(s.subscription, m.resources[s.subscription]))-1)
 		items = append(items, s)
 	}
 	return rows(items)
 }
 
-func (m model) resourcesFor(sub, typ string) []item {
-	src := m.resources[sub]
+func (m model) resourcesFor(sub string) []item {
 	if sub == allSubscriptions {
-		src = m.allItems
+		return m.allItems
 	}
-	if typ == "" {
+	return m.resources[sub]
+}
+
+func filterResources(src []item, typ, tag string) []item {
+	if typ == "" && tag == "" {
 		return src
 	}
 	var items []item
 	for _, it := range src {
-		if it.typ == typ {
+		if (typ == "" || strings.EqualFold(it.typ, typ)) && (tag == "" || slices.Contains(it.tags, tag)) {
 			items = append(items, it)
 		}
 	}
 	return items
 }
 
-func (m model) resourcesTitle() string {
-	if m.typeFilter == "" {
+func groupItems(sub string, resources []item) []item {
+	counts := map[string]int{}
+	names := map[string]string{}
+	for _, it := range resources {
+		k := strings.ToLower(it.group)
+		if _, ok := names[k]; !ok {
+			names[k] = it.group
+		}
+		counts[k]++
+	}
+	keys := slices.Sorted(maps.Keys(names))
+	items := []item{{kind: kindAllResources, icon: iconAll, title: "All resources", desc: fmt.Sprintf("%d resources across %d resource groups", len(resources), len(keys)), subscription: sub}}
+	for _, k := range keys {
+		items = append(items, item{
+			kind:         kindResourceGroup,
+			icon:         iconGroup,
+			title:        names[k],
+			right:        fmt.Sprintf("%d resources", counts[k]),
+			id:           "/subscriptions/" + sub + "/resourceGroups/" + names[k],
+			subscription: sub,
+			group:        names[k],
+		})
+	}
+	return items
+}
+
+func (m model) scoped() []item {
+	src := m.resourcesFor(m.subscription)
+	if m.group == "" {
+		return src
+	}
+	var items []item
+	for _, it := range src {
+		if strings.EqualFold(it.group, m.group) {
+			items = append(items, it)
+		}
+	}
+	return items
+}
+
+func (m model) resourceItems() []item {
+	return filterResources(m.scoped(), m.typeFilter, m.tagFilter)
+}
+
+func (m model) scopeTitle() string {
+	if m.group == "" {
 		return m.subscriptionName
 	}
-	return m.subscriptionName + " · " + m.typeFilter
+	return m.subscriptionName + " · " + m.group
+}
+
+func (m model) resourcesLevel() int {
+	for i := len(m.stack) - 1; i >= 0; i-- {
+		if m.stack[i].view == viewResources {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m model) resourcesTitle() string {
+	parts := []string{m.scopeTitle()}
+	for _, f := range []string{m.typeFilter, m.tagFilter} {
+		if f != "" {
+			parts = append(parts, f)
+		}
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (m model) typeChoices() []item {
-	all := m.resourcesFor(m.subscription, "")
+	all := filterResources(m.scoped(), "", m.tagFilter)
 	counts := map[string]int{}
 	for _, r := range all {
 		counts[r.typ]++
@@ -115,13 +182,28 @@ func (m model) typeChoices() []item {
 	return items
 }
 
-func (m model) applyTypeFilter(typ string) (model, tea.Cmd) {
-	m.stack = m.stack[:len(m.stack)-1]
-	m.typeFilter = typ
+func (m model) tagChoices() []item {
+	all := filterResources(m.scoped(), m.typeFilter, "")
+	counts := map[string]int{}
+	for _, r := range all {
+		for _, t := range r.tags {
+			counts[t]++
+		}
+	}
+	items := []item{{kind: kindTagChoice, icon: iconFilter, title: "All tags", desc: fmt.Sprintf("%d resources", len(all))}}
+	for _, t := range slices.Sorted(maps.Keys(counts)) {
+		items = append(items, item{kind: kindTagChoice, icon: iconTag, title: t, desc: fmt.Sprintf("%d resources", counts[t]), tags: []string{t}})
+	}
+	return items
+}
+
+func (m model) applyFilters(typ, tag string) (model, tea.Cmd) {
+	m.stack = m.stack[:m.resourcesLevel()+1]
+	m.typeFilter, m.tagFilter = typ, tag
 	view := &m.top().list
 	view.Title = m.resourcesTitle()
 	current := selectedKey(*view)
-	cmd := view.SetItems(rows(m.resourcesFor(m.subscription, typ)))
+	cmd := view.SetItems(rows(m.resourceItems()))
 	if !selectKey(view, current) {
 		view.ResetSelected()
 	}
@@ -147,7 +229,7 @@ func (m model) onSubs(msg subsMsg) (model, tea.Cmd) {
 		selectKey(l, current)
 		return m, cmd
 	}
-	m.stack = append(m.stack, level{list: m.newList(m.subscriptionItems(), "Subscriptions", refreshKey, openKey, copyKey), title: "Subscriptions", crumb: "Subscriptions"})
+	m.stack = append(m.stack, level{list: m.newList(m.subscriptionItems(), "Subscriptions"), title: "Subscriptions", crumb: "Subscriptions"})
 	return m, m.warmTokens(msg.items)
 }
 
@@ -165,9 +247,19 @@ func (m model) onResources(msg resourcesMsg) (model, tea.Cmd) {
 	if msg.refresh {
 		cmds = append(cmds, m.flash("refreshed"))
 	}
-	for i, items := range [][]list.Item{m.subscriptionItems(), rows(m.resourcesFor(m.subscription, m.typeFilter))} {
-		if i >= len(m.stack) || m.stack[i].feed != nil || m.stack[i].detail != nil || (i > 0 && !msg.refresh) {
-			break
+	for i := range m.stack {
+		var items []list.Item
+		switch {
+		case i == 0:
+			items = m.subscriptionItems()
+		case !msg.refresh:
+			continue
+		case m.stack[i].view == viewGroups:
+			items = rows(groupItems(m.subscription, m.resourcesFor(m.subscription)))
+		case m.stack[i].view == viewResources:
+			items = rows(m.resourceItems())
+		default:
+			continue
 		}
 		l := &m.stack[i].list
 		current := selectedKey(*l)

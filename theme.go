@@ -211,12 +211,6 @@ func styleList(st styles, l *list.Model, d *list.DefaultDelegate) {
 	ls.Filter.Cursor.Color = col(p.Accent)
 	l.Styles = ls
 	l.FilterInput.SetStyles(ls.Filter)
-	l.Help.Styles.ShortKey = l.Help.Styles.ShortKey.Foreground(col(p.Subtext))
-	l.Help.Styles.ShortDesc = l.Help.Styles.ShortDesc.Foreground(col(p.Muted))
-	l.Help.Styles.ShortSeparator = l.Help.Styles.ShortSeparator.Foreground(col(p.Muted))
-	l.Help.Styles.FullKey = l.Help.Styles.FullKey.Foreground(col(p.Subtext))
-	l.Help.Styles.FullDesc = l.Help.Styles.FullDesc.Foreground(col(p.Muted))
-	l.Help.Styles.FullSeparator = l.Help.Styles.FullSeparator.Foreground(col(p.Muted))
 }
 
 func swatch(p palette) string {

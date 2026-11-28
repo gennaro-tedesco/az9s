@@ -13,7 +13,7 @@ type refreshMsg struct {
 
 func openCacheKey(it item) string {
 	switch it.kind {
-	case kindSubscription, kindAllResources, kindTypeChoice, kindSetting, kindQueue, kindSBSubscription, kindEventHub:
+	case kindSubscription, kindAllResources, kindResourceGroup, kindTypeChoice, kindSetting, kindQueue, kindSBSubscription, kindEventHub:
 		return ""
 	case kindResource:
 		return "details|" + it.key()

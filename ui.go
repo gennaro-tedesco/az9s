@@ -9,10 +9,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/list"
 	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -34,10 +34,18 @@ type resultMsg struct {
 	msg tea.Msg
 }
 
+type levelView int
+
+const (
+	viewOther levelView = iota
+	viewGroups
+	viewResources
+)
+
 type loadedMsg struct {
+	view  levelView
 	title string
 	crumb string
-	help  []key.Binding
 	items []item
 	err   error
 }
@@ -72,6 +80,7 @@ type clearInfoMsg struct {
 }
 
 type level struct {
+	view    levelView
 	list    list.Model
 	feed    *feed
 	title   string
@@ -99,7 +108,10 @@ type model struct {
 	revealed         map[string]string
 	subscription     string
 	subscriptionName string
+	group            string
 	typeFilter       string
+	tagFilter        string
+	cmdline          *textinput.Model
 	spinner          spinner.Model
 	bar              progress.Model
 	dl               *dlState
@@ -195,10 +207,16 @@ func (m *model) settle(err error) bool {
 	return true
 }
 
-func load(title, crumb string, help []key.Binding, fetch func(context.Context) ([]item, error)) job {
+func load(title, crumb string, fetch func(context.Context) ([]item, error)) job {
 	return func(ctx context.Context) tea.Msg {
 		items, err := fetch(ctx)
-		return loadedMsg{title: title, crumb: crumb, help: help, items: items, err: err}
+		return loadedMsg{title: title, crumb: crumb, items: items, err: err}
+	}
+}
+
+func listJob(view levelView, title, crumb string, items []item) job {
+	return func(context.Context) tea.Msg {
+		return loadedMsg{view: view, title: title, crumb: crumb, items: items}
 	}
 }
 
@@ -277,30 +295,31 @@ func isBinary(data []byte) bool {
 
 func (m model) open(it item) job {
 	switch it.kind {
-	case kindSubscription, kindAllResources:
-		items := m.resourcesFor(it.subscription, "")
-		return load(it.title, it.title, resHelp, func(context.Context) ([]item, error) { return items, nil })
+	case kindSubscription:
+		return listJob(viewGroups, it.title, it.title, groupItems(it.subscription, m.resourcesFor(it.subscription)))
+	case kindAllResources, kindResourceGroup:
+		return listJob(viewResources, m.resourcesTitle(), it.title, m.resourceItems())
 	case kindResource:
 		return m.details(it)
 	case kindKeyVault:
-		return openFeed(it.title+" · secrets", it.title, secretHelp, false, true, func() pageFunc { return m.az.secretPages(it.title, it.id) })
+		return openFeed(it.title+" · secrets", it.title, false, true, func() pageFunc { return m.az.secretPages(it.title, it.id) })
 	case kindSecret:
 		return showText(it, it.title, func(ctx context.Context) (string, string, error) {
 			value, err := m.az.secretValue(ctx, it.vault, it.title)
 			return "secret value", value, err
 		})
 	case kindServiceBus:
-		return openFeed(it.title+" · queues and topics", it.title, portalHelp, false, true, func() pageFunc { return m.az.sbEntityPages(it.id) })
+		return openFeed(it.title+" · queues and topics", it.title, false, true, func() pageFunc { return m.az.sbEntityPages(it.id) })
 	case kindTopic:
-		return openFeed(it.entity.namespace+"/"+it.title+" · subscriptions", it.title, portalHelp, false, true, func() pageFunc { return m.az.sbSubscriptionPages(it.id, it.entity.name) })
+		return openFeed(it.entity.namespace+"/"+it.title+" · subscriptions", it.title, false, true, func() pageFunc { return m.az.sbSubscriptionPages(it.id, it.entity.name) })
 	case kindEventHubs:
-		return openFeed(it.title+" · event hubs", it.title, portalHelp, false, true, func() pageFunc { return m.az.eventHubPages(it.id) })
+		return openFeed(it.title+" · event hubs", it.title, false, true, func() pageFunc { return m.az.eventHubPages(it.id) })
 	case kindQueue, kindSBSubscription, kindEventHub:
 		return m.loadChart(newChartView(it, m.st), true)
 	case kindWebApp:
-		return openFeed(it.title+" · slots", it.title, portalHelp, false, false, func() pageFunc { return m.az.slotPages(it.id) })
+		return openFeed(it.title+" · slots", it.title, false, false, func() pageFunc { return m.az.slotPages(it.id) })
 	case kindSlot:
-		return load(it.site.name+" · "+it.title+" · app settings", it.title, secretHelp, func(ctx context.Context) ([]item, error) {
+		return load(it.site.name+" · "+it.title+" · app settings", it.title, func(ctx context.Context) ([]item, error) {
 			return m.az.appSettings(ctx, it)
 		})
 	case kindSetting:
@@ -318,7 +337,7 @@ func (m model) open(it item) job {
 }
 
 func (m model) openBlobs(accountID string, at blobRef, title string) job {
-	return openFeed(title, crumbFor(at), blobHelp, true, false, func() pageFunc { return m.az.blobPages(accountID, at) })
+	return openFeed(title, crumbFor(at), true, false, func() pageFunc { return m.az.blobPages(accountID, at) })
 }
 
 func (m model) pushPager(title, crumb, header, content string, res item) model {
@@ -446,7 +465,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		if !m.settle(msg.err) {
 			return m, nil
 		}
-		m.stack = append(m.stack, level{list: m.newList(rows(msg.items), msg.title, msg.help...), title: msg.title, crumb: msg.crumb})
+		m.stack = append(m.stack, level{view: msg.view, list: m.newList(rows(msg.items), msg.title), title: msg.title, crumb: msg.crumb})
 		return m, nil
 	case feedMsg:
 		return m.onFeed(msg)
@@ -490,6 +509,11 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		return m, cmd
 	case tea.KeyPressMsg:
 		return m.onKey(msg)
+	}
+	if m.cmdline != nil {
+		var cmd tea.Cmd
+		*m.cmdline, cmd = m.cmdline.Update(msg)
+		return m, cmd
 	}
 	if len(m.stack) == 0 {
 		return m, nil
@@ -552,6 +576,9 @@ func (m model) onKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if m.cmdline != nil {
+		return m.commandKey(msg)
+	}
 	top := m.top()
 	if top.detail == nil && top.list.FilterState() == list.Filtering {
 		return m.updateList(msg)
@@ -592,6 +619,11 @@ func (m model) globalKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd, bool)
 	case "d":
 		next, cmd := m.download()
 		return next, cmd, true
+	case ":":
+		next, cmd := m.openCommand()
+		return next, cmd, true
+	case "?":
+		return m.toggleHelp(top), nil, true
 	case "esc":
 		return m.back(msg, top)
 	}
@@ -666,6 +698,8 @@ func (m model) View() tea.View {
 
 func (m model) status(detail *pager, chart *chartView, fetching bool, loadingMore string) string {
 	switch {
+	case m.cmdline != nil:
+		return m.cmdline.View()
 	case detail != nil && detail.searching:
 		return detail.status()
 	case m.dl != nil:
@@ -685,7 +719,7 @@ func (m model) status(detail *pager, chart *chartView, fetching bool, loadingMor
 	case detail != nil:
 		return detail.status()
 	case chart != nil:
-		return m.st.muted.Render("tab switch panel · ↑/↓ select · ←/→ earlier/later · r refresh · o portal · esc back")
+		return m.st.muted.Render(helpHint)
 	}
-	return ""
+	return m.st.muted.Render(helpHint)
 }
