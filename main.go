@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -71,7 +73,14 @@ func main() {
 	if err != nil {
 		exit(err)
 	}
-	if _, err := tea.NewProgram(newModel(newAzure(cli), newStyles(p))).Run(); err != nil {
+	az := newAzure(cli)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	err = az.checkLogin(ctx)
+	cancel()
+	if err != nil {
+		exit(err)
+	}
+	if _, err := tea.NewProgram(newModel(az, newStyles(p))).Run(); err != nil {
 		exit(err)
 	}
 }

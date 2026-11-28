@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -97,6 +99,17 @@ func (az *azure) warmTokens(ctx context.Context, tenants []string) {
 		})
 	}
 	wg.Wait()
+}
+
+func (az *azure) checkLogin(ctx context.Context) error {
+	if _, err := exec.LookPath("az"); err != nil {
+		return errors.New("az CLI not found, install it and run 'az login'")
+	}
+	scope := cloud.AzurePublic.Services[cloud.ResourceManager].Audience + "/.default"
+	if _, err := az.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{scope}, EnableCAE: true}); err != nil {
+		return errors.New(shortError(err))
+	}
+	return nil
 }
 
 func clientOptions() azcore.ClientOptions {
