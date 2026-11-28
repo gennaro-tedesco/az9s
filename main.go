@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -11,7 +13,24 @@ import (
 	"github.com/pkg/browser"
 )
 
-const usage = "usage: az9s [--theme [name]]"
+const usage = `usage: az9s [--help | --version | --theme [name]]
+
+  --help          show this help
+  --version       show the commit of the installed binary
+  --theme         list available themes
+  --theme <name>  set the theme`
+
+func version() error {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" {
+				fmt.Println(s.Value)
+				return nil
+			}
+		}
+	}
+	return errors.New("no installed binary found: version information unavailable")
+}
 
 func exit(err error) {
 	if err != nil {
@@ -24,6 +43,11 @@ func exit(err error) {
 func main() {
 	switch args := os.Args[1:]; {
 	case len(args) == 0:
+	case args[0] == "--help" && len(args) == 1:
+		fmt.Println(usage)
+		exit(nil)
+	case args[0] == "--version" && len(args) == 1:
+		exit(version())
 	case args[0] == "--theme" && len(args) == 1:
 		exit(listThemes())
 	case args[0] == "--theme" && len(args) == 2:
