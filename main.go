@@ -68,6 +68,10 @@ func main() {
 	if err != nil {
 		exit(err)
 	}
+	state, err := loadLocalState()
+	if err != nil {
+		exit(err)
+	}
 	browser.Stdout, browser.Stderr = io.Discard, io.Discard
 	cli, err := azidentity.NewAzureCLICredential(nil)
 	if err != nil {
@@ -80,7 +84,7 @@ func main() {
 	if err != nil {
 		exit(err)
 	}
-	if _, err := tea.NewProgram(newModel(az, newStyles(p))).Run(); err != nil {
+	if _, err := tea.NewProgram(newModel(az, newStyles(p), state)).Run(); err != nil {
 		exit(err)
 	}
 }

@@ -17,6 +17,7 @@ const helpText = "# az9s\n\n" +
 	"| `↑`/`↓`, `k`/`j`, mouse wheel | move the cursor |\n" +
 	"| `←`/`→`, `pgup`/`pgdown` | previous / next page |\n" +
 	"| `g`/`G`, `home`/`end` | first / last item |\n" +
+	"| `tab` | switch between subscriptions and favorites on the home screen |\n" +
 	"| `?` | open or close this help |\n" +
 	"| `q`, `ctrl+c` | quit |\n\n" +
 	"Views you open are cached: going back and opening them again shows them at once and refreshes them in the background.\n\n" +
@@ -31,6 +32,7 @@ const helpText = "# az9s\n\n" +
 	"| `T` | filter by tag (`key=value`) |\n" +
 	"| `:` | open the command bar |\n" +
 	"| `i` | show the resource's full JSON |\n" +
+	"| `f` | favorite / unfavorite the resource |\n" +
 	"| `o` | open in the Azure portal |\n" +
 	"| `y` | copy the resource ID |\n" +
 	"| `r` | reload subscriptions and resources |\n\n" +
@@ -44,6 +46,8 @@ const helpText = "# az9s\n\n" +
 	"| `:eh` | Event Hubs namespaces |\n" +
 	"| `:st` | storage accounts |\n" +
 	"| `:app` | web apps |\n" +
+	"| `:fav` | favorite resources |\n" +
+	"| `:recent` | the 10 most recently opened resources |\n" +
 	"| `:<provider/type>` | any resource type, e.g. `:microsoft.sql/servers` |\n" +
 	"| `:all` | clear the type and tag filters |\n" +
 	"| `:sub` | back to the subscription list |\n\n" +
@@ -78,7 +82,8 @@ const helpText = "# az9s\n\n" +
 	"| `g`/`G` | top / bottom |\n\n" +
 	"## Configuration\n\n" +
 	"Run `az9s --theme` to list themes and `az9s --theme <name>` to set one. " +
-	"Settings live in `~/.config/az9s/config.toml` (or `$XDG_CONFIG_HOME/az9s/config.toml`); `AZ9S_THEME` overrides the theme for one run.\n"
+	"Settings live in `~/.config/az9s/config.toml` (or `$XDG_CONFIG_HOME/az9s/config.toml`); `AZ9S_THEME` overrides the theme for one run. " +
+	"Favorites and recent resource IDs are stored in `state.json` in the same directory.\n"
 
 func (m model) hints() string {
 	if len(m.stack) == 0 {
@@ -87,6 +92,13 @@ func (m model) hints() string {
 	top := m.top()
 	it, selected := m.selected()
 	var keys []string
+	if len(m.stack) == 1 {
+		if m.homeFavorites {
+			keys = append(keys, "tab subscriptions")
+		} else {
+			keys = append(keys, "tab favorites")
+		}
+	}
 	switch {
 	case top.detail != nil:
 		keys = append(keys, "/ search", "w wrap", "l lines")
@@ -110,6 +122,13 @@ func (m model) hints() string {
 	}
 	if selected && it.id != "" {
 		keys = append(keys, "o portal")
+	}
+	if selected && it.kind.isResource() {
+		if m.state.isFavorite(it.id) {
+			keys = append(keys, "f unfavorite")
+		} else {
+			keys = append(keys, "f favorite")
+		}
 	}
 	if selected {
 		if hint := copyHint(m, it); hint != "" {

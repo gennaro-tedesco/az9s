@@ -111,9 +111,14 @@ type styles struct {
 	muted lipgloss.Style
 	title lipgloss.Style
 	crumb lipgloss.Style
+	tab   lipgloss.Style
+	tabOn lipgloss.Style
 }
 
 func newStyles(p palette) styles {
+	tab := lipgloss.NewStyle().
+		Foreground(col(p.Muted)).
+		Padding(0, 1)
 	return styles{
 		palette: p,
 		err:     lipgloss.NewStyle().Foreground(col(p.Error)),
@@ -122,6 +127,8 @@ func newStyles(p palette) styles {
 		muted:   lipgloss.NewStyle().Foreground(col(p.Muted)),
 		title:   lipgloss.NewStyle().Bold(true).Foreground(col(p.TitleFG)).Background(col(p.TitleBG)).Padding(0, 1),
 		crumb:   lipgloss.NewStyle().Foreground(col(p.Muted)).Padding(0, 1),
+		tab:     tab,
+		tabOn:   tab.Bold(true).Foreground(col(p.TitleFG)).Background(col(p.TitleBG)),
 	}
 }
 

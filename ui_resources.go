@@ -9,7 +9,10 @@ import (
 
 	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
+
+const homeTabsHeight = 1
 
 type subsMsg struct {
 	items   []item
@@ -77,6 +80,93 @@ func (m model) subscriptionItems() []list.Item {
 		items = append(items, s)
 	}
 	return rows(items)
+}
+
+func (m model) savedItems(ids []string) []item {
+	byID := make(map[string]item, len(m.allItems))
+	for _, it := range m.allItems {
+		byID[resourceID(it.id)] = it
+	}
+	items := make([]item, 0, len(ids))
+	for _, id := range ids {
+		if it, ok := byID[resourceID(id)]; ok {
+			items = append(items, it)
+		}
+	}
+	return items
+}
+
+func (m model) homeTabs() string {
+	subscriptions, favorites := m.st.tabOn, m.st.tab
+	if m.homeFavorites {
+		subscriptions, favorites = favorites, subscriptions
+	}
+	tabs := lipgloss.JoinHorizontal(
+		lipgloss.Top,
+		subscriptions.Render("Subscriptions"),
+		favorites.Render("Favorites"),
+	)
+	return lipgloss.NewStyle().MarginLeft(1).Render(tabs)
+}
+
+func (m model) homeCrumb() string {
+	if m.homeFavorites {
+		return "Favorites"
+	}
+	return "Subscriptions"
+}
+
+func (m model) sizeHomeList(l *list.Model) {
+	l.SetShowTitle(false)
+	l.SetSize(m.width, m.listHeight()-(homeTabsHeight-1))
+}
+
+func (m model) homeItems() []list.Item {
+	if m.homeFavorites {
+		return rows(m.savedItems(m.state.Favorites))
+	}
+	return m.subscriptionItems()
+}
+
+func (m model) setHomeTab(favorites bool) (model, tea.Cmd) {
+	m.homeFavorites = favorites
+	top := &m.stack[0]
+	top.title, top.crumb = m.homeCrumb(), m.homeCrumb()
+	top.list.ResetSelected()
+	return m, top.list.SetItems(m.homeItems())
+}
+
+func (m model) toggleFavorite() (model, tea.Cmd) {
+	it, ok := m.selected()
+	if !ok || !it.kind.isResource() {
+		return m, nil
+	}
+	favorite := m.state.toggleFavorite(it.id)
+	if err := saveLocalState(m.state); err != nil {
+		m.state.toggleFavorite(it.id)
+		m.err = err
+		return m, nil
+	}
+	var cmd tea.Cmd
+	if len(m.stack) == 1 && m.homeFavorites {
+		m, cmd = m.setHomeTab(true)
+	}
+	action := "removed from favorites"
+	if favorite {
+		action = "added to favorites"
+	}
+	return m, tea.Batch(cmd, m.flash(it.title+" "+action))
+}
+
+func (m model) openSaved(title string, ids []string) (model, tea.Cmd) {
+	m.abort()
+	m.stack = append(m.stack, level{
+		view:  viewOther,
+		list:  m.newList(rows(m.savedItems(ids)), title),
+		title: title,
+		crumb: title,
+	})
+	return m, nil
 }
 
 func (m model) resourcesFor(sub string) []item {
@@ -225,11 +315,13 @@ func (m model) onSubs(msg subsMsg) (model, tea.Cmd) {
 	if msg.refresh && len(m.stack) > 0 {
 		l := &m.stack[0].list
 		current := selectedKey(*l)
-		cmd := l.SetItems(m.subscriptionItems())
+		cmd := l.SetItems(m.homeItems())
 		selectKey(l, current)
 		return m, cmd
 	}
-	m.stack = append(m.stack, level{list: m.newList(m.subscriptionItems(), "Subscriptions"), title: "Subscriptions", crumb: "Subscriptions"})
+	home := m.newList(m.homeItems(), "")
+	m.sizeHomeList(&home)
+	m.stack = append(m.stack, level{list: home, title: m.homeCrumb(), crumb: m.homeCrumb()})
 	return m, m.warmTokens(msg.items)
 }
 
@@ -251,7 +343,7 @@ func (m model) onResources(msg resourcesMsg) (model, tea.Cmd) {
 		var items []list.Item
 		switch {
 		case i == 0:
-			items = m.subscriptionItems()
+			items = m.homeItems()
 		case !msg.refresh:
 			continue
 		case m.stack[i].view == viewGroups:

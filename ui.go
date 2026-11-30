@@ -127,12 +127,14 @@ type model struct {
 	reqID            int
 	openKey          string
 	openJob          job
+	state            localState
+	homeFavorites    bool
 }
 
-func newModel(az *azure, st styles) model {
+func newModel(az *azure, st styles, state localState) model {
 	sp := spinner.New(spinner.WithStyle(lipgloss.NewStyle().Foreground(col(st.Accent))))
 	bar := progress.New(progress.WithWidth(24), progress.WithColors(col(st.AccentDim), col(st.Accent)))
-	return model{az: az, st: st, spinner: sp, bar: bar, cache: map[string]level{}, counts: map[string]string{}, revealed: map[string]string{}, loading: true, resourcesLoading: true}
+	return model{az: az, st: st, spinner: sp, bar: bar, cache: map[string]level{}, counts: map[string]string{}, revealed: map[string]string{}, loading: true, resourcesLoading: true, state: state}
 }
 
 func (m model) Init() tea.Cmd {
@@ -388,6 +390,9 @@ func portalTarget(it item) string {
 }
 
 func (m model) breadcrumb() string {
+	if len(m.stack) == 1 {
+		return m.homeTabs()
+	}
 	crumbs := make([]string, 0, len(m.stack))
 	for _, lv := range m.stack {
 		crumbs = append(crumbs, lv.crumb)
@@ -533,6 +538,9 @@ func (m model) resize(msg tea.WindowSizeMsg) model {
 	for i := range m.stack {
 		m.stack[i] = m.sized(m.stack[i])
 	}
+	if len(m.stack) > 0 {
+		m.sizeHomeList(&m.stack[0].list)
+	}
 	return m
 }
 
@@ -619,6 +627,15 @@ func (m model) globalKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd, bool)
 	case "d":
 		next, cmd := m.download()
 		return next, cmd, true
+	case "f":
+		next, cmd := m.toggleFavorite()
+		return next, cmd, true
+	case "tab":
+		if len(m.stack) == 1 && top.detail == nil {
+			next, cmd := m.setHomeTab(!m.homeFavorites)
+			return next, cmd, true
+		}
+		return m, nil, false
 	case ":":
 		next, cmd := m.openCommand()
 		return next, cmd, true
@@ -681,7 +698,9 @@ func (m model) View() tea.View {
 			chart = top.chart
 			content = chart.view(m.width, m.listHeight())
 		default:
-			content = top.list.View()
+			view := top.list
+			view.SetShowStatusBar(len(view.VisibleItems()) > 0)
+			content = view.View()
 			if f := top.feed; f != nil {
 				fetching = f.fetching
 				if f.lazy && !f.done && top.list.FilterState() != list.Unfiltered {

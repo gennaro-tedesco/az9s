@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -72,14 +73,16 @@ func TestCommandType(t *testing.T) {
 }
 
 func homeModel() model {
-	m := newModel(nil, newStyles(themes[defaultTheme]))
+	m := newModel(nil, newStyles(themes[defaultTheme]), localState{})
 	m.width, m.height = 80, 40
 	m.loading, m.resourcesLoading = false, false
 	m.resources = map[string][]item{"s1": testResources()}
 	m.subs = []item{{kind: kindSubscription, title: "sub", subscription: "s1"}}
 	m.subNames = map[string]string{"s1": "sub"}
 	m.indexResources()
-	m.stack = []level{{list: m.newList(m.subscriptionItems(), "Subscriptions"), crumb: "Subscriptions"}}
+	home := m.newList(m.homeItems(), "")
+	m.sizeHomeList(&home)
+	m.stack = []level{{list: home, title: m.homeCrumb(), crumb: m.homeCrumb()}}
 	return m
 }
 
@@ -188,6 +191,78 @@ func TestCommandsOpenAllResources(t *testing.T) {
 	}
 }
 
+func TestHomeTabsShowFavorites(t *testing.T) {
+	m := homeModel()
+	m.state.Favorites = []string{"/r/sb-pay"}
+	tabs := ansi.Strip(m.homeTabs())
+	if strings.ContainsAny(tabs, "╭╮╰╯─│") || strings.Contains(tabs, "\n") {
+		t.Fatalf("tabs contain borders:\n%s", tabs)
+	}
+	if !strings.Contains(tabs, "Subscriptions  Favorites") {
+		t.Fatalf("tabs are not adjacent:\n%s", tabs)
+	}
+	if strings.Count(ansi.Strip(m.View().Content), "Subscriptions") != 1 {
+		t.Fatalf("home renders duplicate tab labels:\n%s", ansi.Strip(m.View().Content))
+	}
+	m = press(m, '\t')
+	if !m.homeFavorites {
+		t.Fatal("home did not switch to favorites")
+	}
+	if got, want := rowTitles(m), []string{"sb-pay"}; !slices.Equal(got, want) {
+		t.Fatalf("favorite rows = %v, want %v", got, want)
+	}
+	m = press(m, '\t')
+	if m.homeFavorites {
+		t.Fatal("home did not switch back to subscriptions")
+	}
+	if got, want := rowTitles(m), []string{"All resources", "sub"}; !slices.Equal(got, want) {
+		t.Fatalf("subscription rows = %v, want %v", got, want)
+	}
+}
+
+func TestEmptyListShowsOneEmptyState(t *testing.T) {
+	m := homeModel()
+	m = press(m, '\t')
+	content := ansi.Strip(m.View().Content)
+	if got := strings.Count(strings.ToLower(content), "no items"); got != 1 {
+		t.Fatalf("empty-state count = %d, want 1:\n%s", got, content)
+	}
+}
+
+func TestFavoriteAndRecentCommands(t *testing.T) {
+	m := homeModel()
+	m.state.Favorites = []string{"/r/kv-pay"}
+	m.state.Recent = []string{"/r/sb-pay", "/r/law-shared"}
+	m, _ = m.runCommand("fav")
+	if got, want := rowTitles(m), []string{"kv-pay"}; !slices.Equal(got, want) {
+		t.Fatalf("favorite command rows = %v, want %v", got, want)
+	}
+
+	m = homeModel()
+	m.state.Recent = []string{"/r/sb-pay", "/r/law-shared"}
+	m, _ = m.runCommand("recent")
+	if got, want := rowTitles(m), []string{"sb-pay", "law-shared"}; !slices.Equal(got, want) {
+		t.Fatalf("recent command rows = %v, want %v", got, want)
+	}
+}
+
+func TestToggleFavoritePersistsResourceID(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	m := homeModel()
+	m.stack = append(m.stack, level{view: viewResources, list: m.newList(rows(testResources()), "resources")})
+	m, _ = m.toggleFavorite()
+	if !m.state.isFavorite("/r/kv-pay") {
+		t.Fatal("selected resource was not favorited")
+	}
+	state, err := loadLocalState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.isFavorite("/r/kv-pay") {
+		t.Fatal("favorite was not persisted")
+	}
+}
+
 func TestHelpToggles(t *testing.T) {
 	m := homeModel()
 	m = press(m, '?')
@@ -221,7 +296,7 @@ func footer(m model) string {
 
 func TestFooterHintsFollowSelectedRow(t *testing.T) {
 	m := homeModel()
-	if got := footer(m); got != "? help" {
+	if got := footer(m); got != "tab favorites · ? help" {
 		t.Fatalf("home on All resources: %q", got)
 	}
 	m = openRow(t, m, "sub")
@@ -230,7 +305,7 @@ func TestFooterHintsFollowSelectedRow(t *testing.T) {
 		t.Fatalf("resource group row: %q", got)
 	}
 	m = openRow(t, m, "rg-pay")
-	if got := footer(m); got != "t type · T tag · i details · o portal · y copy ID · ? help" {
+	if got := footer(m); got != "t type · T tag · i details · o portal · f favorite · y copy ID · ? help" {
 		t.Fatalf("resource row: %q", got)
 	}
 	m = press(m, 't')

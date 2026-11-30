@@ -259,9 +259,17 @@ func (m model) enter(it item, ok bool) (model, tea.Cmd) {
 			return m, nil
 		}
 	}
-	if j := m.open(it); j != nil {
-		return m.runCached(openCacheKey(it), j)
+	var stateErr error
+	if it.kind.isResource() {
+		m.state.addRecent(it.id)
+		stateErr = saveLocalState(m.state)
 	}
+	if j := m.open(it); j != nil {
+		next, cmd := m.runCached(openCacheKey(it), j)
+		next.err = stateErr
+		return next, cmd
+	}
+	m.err = stateErr
 	return m, nil
 }
 
@@ -285,7 +293,11 @@ func (m model) updateList(msg tea.Msg) (model, tea.Cmd) {
 }
 
 func (m model) click(mm tea.MouseClickMsg, top *level) (model, tea.Cmd) {
-	idx, ok := rowAt(top.list, mm.Y-1)
+	headerHeight := 1
+	if len(m.stack) == 1 {
+		headerHeight = homeTabsHeight
+	}
+	idx, ok := rowAt(top.list, mm.Y-headerHeight)
 	if mm.Button != tea.MouseLeft || !ok || top.list.FilterState() == list.Filtering {
 		return m, nil
 	}

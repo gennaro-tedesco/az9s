@@ -29,7 +29,7 @@ func commandType(name string) (string, bool) {
 }
 
 func (m model) commandSuggestions() []string {
-	seen := map[string]bool{"all": true, "sub": true}
+	seen := map[string]bool{"all": true, "fav": true, "recent": true, "sub": true}
 	for alias := range typeAliases {
 		seen[alias] = true
 	}
@@ -78,7 +78,17 @@ func (m model) runCommand(input string) (model, tea.Cmd) {
 	if name == "sub" {
 		m.abort()
 		m.stack = m.stack[:1]
-		return m, nil
+		return m.setHomeTab(false)
+	}
+	if name == "fav" || name == "recent" {
+		if m.resources == nil {
+			cmd := m.flash("resources still loading")
+			return m, cmd
+		}
+		if name == "fav" {
+			return m.openSaved("Favorites", m.state.Favorites)
+		}
+		return m.openSaved("Recent resources", m.state.Recent)
 	}
 	typ, ok := commandType(name)
 	if !ok {
