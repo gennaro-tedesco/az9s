@@ -332,3 +332,25 @@ func TestFooterHintsFollowSelectedRow(t *testing.T) {
 		t.Fatal("list key legend still shown")
 	}
 }
+
+func TestSpinnerTicksOnlyWhileBusy(t *testing.T) {
+	m := homeModel()
+	next, cmd := m.Update(m.spinner.Tick())
+	m = next.(model)
+	if m.spinning || cmd != nil {
+		t.Fatalf("idle tick: spinning=%v cmd=%v, want stopped with no command", m.spinning, cmd != nil)
+	}
+
+	m.loading = true
+	next, cmd = m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+	m = next.(model)
+	if !m.spinning || cmd == nil {
+		t.Fatalf("busy update: spinning=%v cmd=%v, want restarted", m.spinning, cmd != nil)
+	}
+
+	next, cmd = m.Update(m.spinner.Tick())
+	m = next.(model)
+	if !m.spinning || cmd == nil {
+		t.Fatalf("busy tick: spinning=%v cmd=%v, want next tick scheduled", m.spinning, cmd != nil)
+	}
+}

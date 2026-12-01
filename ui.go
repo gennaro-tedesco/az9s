@@ -113,6 +113,7 @@ type model struct {
 	tagFilter        string
 	cmdline          *textinput.Model
 	spinner          spinner.Model
+	spinning         bool
 	bar              progress.Model
 	dl               *dlState
 	loading          bool
@@ -134,7 +135,7 @@ type model struct {
 func newModel(az *azure, st styles, state localState) model {
 	sp := spinner.New(spinner.WithStyle(lipgloss.NewStyle().Foreground(col(st.Accent))))
 	bar := progress.New(progress.WithWidth(24), progress.WithColors(col(st.AccentDim), col(st.Accent)))
-	return model{az: az, st: st, spinner: sp, bar: bar, cache: map[string]level{}, counts: map[string]string{}, revealed: map[string]string{}, loading: true, resourcesLoading: true, state: state}
+	return model{az: az, st: st, spinner: sp, spinning: true, bar: bar, cache: map[string]level{}, counts: map[string]string{}, revealed: map[string]string{}, loading: true, resourcesLoading: true, state: state}
 }
 
 func (m model) Init() tea.Cmd {
@@ -438,7 +439,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		id := next.infoID
 		cmd = tea.Batch(cmd, tea.Tick(infoTimeout, func(time.Time) tea.Msg { return clearInfoMsg{id: id} }))
 	}
-	return next, tea.Batch(cmd, next.after())
+	cmd = tea.Batch(cmd, next.after())
+	if !next.spinning && next.busy() {
+		next.spinning = true
+		cmd = tea.Batch(cmd, next.spinner.Tick)
+	}
+	return next, cmd
+}
+
+func (m model) busy() bool {
+	if m.loading || m.resourcesLoading || m.pending != nil || (m.dl != nil && m.dl.scanning) {
+		return true
+	}
+	return len(m.stack) > 0 && m.top().feed != nil && m.top().feed.fetching
 }
 
 func (m model) onResult(msg resultMsg) (model, tea.Cmd) {
@@ -509,6 +522,10 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		}
 		return m, nil
 	case spinner.TickMsg:
+		if !m.busy() {
+			m.spinning = false
+			return m, nil
+		}
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
