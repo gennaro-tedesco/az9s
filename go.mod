@@ -1,4 +1,4 @@
-module az9s
+module github.com/gennaro-tedesco/az9s
 
 go 1.27.4
 
