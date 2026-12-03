@@ -32,6 +32,7 @@ const (
 	kindEventHub
 	kindTagChoice
 	kindResourceGroup
+	kindRole
 )
 
 var resourceKinds = map[string]kind{
@@ -145,6 +146,7 @@ type item struct {
 	blob         blobRef
 	entity       entityRef
 	site         siteRef
+	role         roleRef
 }
 
 func (i item) Title() string       { return i.icon + "  " + i.title }

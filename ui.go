@@ -88,6 +88,7 @@ type level struct {
 	restore string
 	detail  *pager
 	chart   *chartView
+	pim     *pimPanel
 	res     item
 	key     string
 	again   job
@@ -112,6 +113,7 @@ type model struct {
 	typeFilter       string
 	tagFilter        string
 	cmdline          *textinput.Model
+	submit           func(model, string) (model, tea.Cmd)
 	spinner          spinner.Model
 	spinning         bool
 	bar              progress.Model
@@ -509,6 +511,10 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		return m.onDownloaded(msg)
 	case chartMsg:
 		return m.onChart(msg), nil
+	case pimRolesMsg:
+		return m.onPimRoles(msg)
+	case pimActivatedMsg:
+		return m.onPimActivated(msg)
 	case statusMsg:
 		m.err = msg.err
 		if msg.err != nil {
@@ -557,6 +563,9 @@ func (m model) resize(msg tea.WindowSizeMsg) model {
 	}
 	if len(m.stack) > 0 {
 		m.sizeHomeList(&m.stack[0].list)
+		if p := m.homePim(); p != nil {
+			m.sizePim(p)
+		}
 	}
 	return m
 }
@@ -615,6 +624,11 @@ func (m model) onKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
 		m.abort()
 		cmd := m.flash("cancelled")
 		return m, cmd
+	}
+	if top.pim != nil {
+		if next, cmd, ok := m.pimKey(msg, top); ok {
+			return next, cmd
+		}
 	}
 	if next, cmd, ok := m.globalKey(msg, top); ok {
 		return next, cmd
@@ -718,6 +732,9 @@ func (m model) View() tea.View {
 			view := top.list
 			view.SetShowStatusBar(len(view.VisibleItems()) > 0)
 			content = view.View()
+			if top.pim != nil {
+				content = m.pimView(content, top.pim)
+			}
 			if f := top.feed; f != nil {
 				fetching = f.fetching
 				if f.lazy && !f.done && top.list.FilterState() != list.Unfiltered {

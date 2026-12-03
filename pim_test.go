@@ -1,0 +1,237 @@
+package main
+
+import (
+	"encoding/base64"
+	"errors"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2"
+)
+
+func fakeToken(payload string) string {
+	return "e30." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".sig"
+}
+
+func TestTokenOID(t *testing.T) {
+	cases := []struct {
+		token string
+		want  string
+		ok    bool
+	}{
+		{fakeToken(`{"oid":"user-1"}`), "user-1", true},
+		{fakeToken(`{"sub":"x"}`), "", false},
+		{"not-a-token", "", false},
+		{"a.!!!.c", "", false},
+	}
+	for _, c := range cases {
+		got, err := tokenOID(c.token)
+		if got != c.want || (err == nil) != c.ok {
+			t.Errorf("tokenOID(%q) = %q, %v; want %q, ok=%v", c.token, got, err, c.want, c.ok)
+		}
+	}
+}
+
+func roleProps(name string) *armauthorization.ExpandedProperties {
+	return &armauthorization.ExpandedProperties{RoleDefinition: &armauthorization.ExpandedPropertiesRoleDefinition{DisplayName: to.Ptr(name)}}
+}
+
+func eligibility(scope, def, name, schedule string) *armauthorization.RoleEligibilityScheduleInstance {
+	return &armauthorization.RoleEligibilityScheduleInstance{Properties: &armauthorization.RoleEligibilityScheduleInstanceProperties{
+		Scope: to.Ptr(scope), RoleDefinitionID: to.Ptr(def), RoleEligibilityScheduleID: to.Ptr(schedule), ExpandedProperties: roleProps(name),
+	}}
+}
+
+func assignment(scope, def, name string, end *time.Time) *armauthorization.RoleAssignmentScheduleInstance {
+	return &armauthorization.RoleAssignmentScheduleInstance{Properties: &armauthorization.RoleAssignmentScheduleInstanceProperties{
+		Scope: to.Ptr(scope), RoleDefinitionID: to.Ptr(def), EndDateTime: end, ExpandedProperties: roleProps(name),
+	}}
+}
+
+func TestPimRolesKeepSubscriptionScopeAndMerge(t *testing.T) {
+	scope := "/subscriptions/s1"
+	end := time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
+	eligible := eligibleRoles(scope, []*armauthorization.RoleEligibilityScheduleInstance{
+		eligibility(scope, "/def/reader", "Reader", scope+"/providers/Microsoft.Authorization/roleEligibilitySchedules/e-reader"),
+		eligibility("/SUBSCRIPTIONS/S1", "/def/contrib", "Contributor", "x/e-contrib"),
+		eligibility(scope+"/resourceGroups/rg", "/def/owner", "Owner", "x/e-owner"),
+		eligibility("/providers/Microsoft.Management/managementGroups/mg", "/def/admin", "Admin", "x/e-admin"),
+	})
+	active := activeRoles(scope, []*armauthorization.RoleAssignmentScheduleInstance{
+		assignment(scope, "/def/contrib", "Contributor", &end),
+		assignment(scope, "/def/billing", "Billing Reader", nil),
+		assignment(scope+"/resourceGroups/rg", "/def/owner", "Owner", nil),
+	})
+	got := mergeRoles(append(eligible, active...))
+	want := []struct {
+		title, eligibility string
+		state              roleState
+		selectable         bool
+	}{
+		{"Billing Reader", "", roleActive, false},
+		{"Contributor", "e-contrib", roleActive, false},
+		{"Reader", "e-reader", roleEligible, true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d roles %v, want %d", len(got), titles(got), len(want))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.title != w.title || g.role.eligibility != w.eligibility || g.role.state != w.state || g.role.selectable() != w.selectable || g.kind != kindRole {
+			t.Errorf("role %d = %+v, want %+v", i, g, w)
+		}
+	}
+	if got[0].desc != "active · permanent" {
+		t.Errorf("permanent role desc = %q", got[0].desc)
+	}
+	if got[1].desc != "active until "+end.Local().Format(timeLayout) {
+		t.Errorf("timed role desc = %q", got[1].desc)
+	}
+}
+
+func TestActivationResult(t *testing.T) {
+	cases := []struct {
+		status string
+		err    error
+		want   roleState
+	}{
+		{"Provisioned", nil, roleActive},
+		{"Granted", nil, roleActive},
+		{"Accepted", nil, roleProvisioning},
+		{"ScheduleCreated", nil, roleProvisioning},
+		{"PendingApproval", nil, rolePending},
+		{"PendingAdminDecision", nil, rolePending},
+		{"Denied", nil, roleFailed},
+		{"", nil, roleFailed},
+		{"", &azcore.ResponseError{StatusCode: 400, ErrorCode: pimExists}, roleActive},
+		{"", &azcore.ResponseError{StatusCode: 400, ErrorCode: pimNeedsMFA}, roleFailed},
+		{"", errors.New("400 RoleAssignmentRequestPolicyValidationFailed: ExpirationRule"), roleFailed},
+	}
+	for _, c := range cases {
+		got, note := activationResult(c.status, c.err)
+		if got != c.want || note == "" {
+			t.Errorf("activationResult(%q, %v) = %v, %q; want %v with a note", c.status, c.err, got, note, c.want)
+		}
+	}
+}
+
+func TestRoleIcon(t *testing.T) {
+	cases := []struct {
+		state  roleState
+		marked bool
+		want   string
+	}{
+		{roleEligible, false, iconRoleOff},
+		{roleEligible, true, iconRoleMark},
+		{roleActive, false, iconRoleOn},
+		{rolePending, false, iconRoleWait},
+		{roleProvisioning, false, iconRoleBusy},
+		{roleFailed, false, iconRoleFail},
+	}
+	for _, c := range cases {
+		if got := roleIcon(c.state, c.marked); got != c.want {
+			t.Errorf("roleIcon(%v, %v) = %q, want %q", c.state, c.marked, got, c.want)
+		}
+	}
+}
+
+func testPanel() *pimPanel {
+	m := model{st: newStyles(themes[defaultTheme]), counts: map[string]string{}, revealed: map[string]string{}, width: 80, height: 24}
+	p := &pimPanel{sub: item{title: "sub", subscription: "s1"}, marked: map[string]bool{}, list: m.newList(nil, "")}
+	p.roles = []item{
+		{kind: kindRole, title: "Contributor", id: "/def/contrib", role: roleRef{eligibility: "e1", state: roleEligible}},
+		{kind: kindRole, title: "Owner", id: "/def/owner", role: roleRef{state: roleActive}},
+		{kind: kindRole, title: "Reader", id: "/def/reader", role: roleRef{eligibility: "e2", state: roleFailed}},
+	}
+	p.render()
+	return p
+}
+
+func TestPimPanelKeys(t *testing.T) {
+	m := homeModel()
+	m.top().list.Select(1)
+	m = press(m, 'p')
+	p := m.homePim()
+	if p == nil || !p.focus || p.sub.subscription != "s1" {
+		t.Fatalf("p on a subscription did not open a focused panel: %+v", p)
+	}
+	if main, panel := m.homeWidths(); main+panel != m.width || panel == 0 {
+		t.Errorf("widths = %d + %d, want them to fill %d", main, panel, m.width)
+	}
+	next, _ := m.Update(pimRolesMsg{sub: "s1", items: testPanel().roles})
+	m = next.(model)
+	if p = m.homePim(); p.loading || len(p.list.Items()) != 3 {
+		t.Fatalf("roles not loaded: loading=%v items=%d", p.loading, len(p.list.Items()))
+	}
+	m = press(m, tea.KeyTab)
+	if m.homePim().focus {
+		t.Fatal("tab did not move focus to the subscriptions")
+	}
+	m = press(m, tea.KeyTab)
+	m = press(m, tea.KeySpace)
+	if !m.homePim().marked["/def/contrib"] {
+		t.Fatalf("space did not mark the role under the cursor: %v", m.homePim().marked)
+	}
+	m = press(m, tea.KeyEnter)
+	if m.cmdline == nil || m.submit == nil {
+		t.Fatal("enter did not open the justification prompt")
+	}
+	m = press(m, tea.KeyEnter)
+	if m.homePim().roles[0].role.state != roleEligible || m.info == "" {
+		t.Errorf("an empty justification must be refused: state=%v info=%q", m.homePim().roles[0].role.state, m.info)
+	}
+	m = press(m, tea.KeyEnter)
+	for _, r := range "ticket 42" {
+		next, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		m = next.(model)
+	}
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(model)
+	if cmd == nil || m.homePim().roles[0].role.state != roleProvisioning || len(m.homePim().marked) != 0 {
+		t.Fatalf("activation did not start: state=%v marked=%v", m.homePim().roles[0].role.state, m.homePim().marked)
+	}
+	next, _ = m.Update(pimActivatedMsg{sub: "s1", ids: []string{"/def/contrib"}, states: []roleState{rolePending}, notes: []string{"waiting for approval"}})
+	m = next.(model)
+	if r := m.homePim().roles[0]; r.role.state != rolePending || r.desc != "waiting for approval" {
+		t.Errorf("activation result not applied: %+v", r)
+	}
+	next, _ = m.Update(pimRolesMsg{sub: "s1", items: testPanel().roles, keep: true})
+	m = next.(model)
+	if r := m.homePim().roles[0]; r.role.state != rolePending {
+		t.Errorf("reload after activation lost the pending state: %+v", r)
+	}
+	m = press(m, tea.KeyEscape)
+	if m.homePim() != nil {
+		t.Error("esc did not close the panel")
+	}
+	if main, _ := m.homeWidths(); main != m.width {
+		t.Errorf("main list width after close = %d, want %d", main, m.width)
+	}
+}
+
+func TestPimPanelSelection(t *testing.T) {
+	p := testPanel()
+	p.toggleAll()
+	if !p.marked["/def/contrib"] || !p.marked["/def/reader"] || p.marked["/def/owner"] {
+		t.Fatalf("select all marked %v", p.marked)
+	}
+	if got := titles(p.targets()); len(got) != 2 {
+		t.Errorf("targets = %v, want Contributor and Reader", got)
+	}
+	p.toggleAll()
+	if len(p.marked) != 0 {
+		t.Errorf("second select all left %v", p.marked)
+	}
+	p.list.Select(1)
+	p.toggleCurrent()
+	if len(p.marked) != 0 || len(p.targets()) != 0 {
+		t.Errorf("an active role must not be selectable: %v", p.marked)
+	}
+	p.list.Select(0)
+	if got := titles(p.targets()); len(got) != 1 || got[0] != "Contributor" {
+		t.Errorf("targets without marks = %v, want the role under the cursor", got)
+	}
+}

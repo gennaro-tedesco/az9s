@@ -39,18 +39,30 @@ func (m model) commandSuggestions() []string {
 	return slices.Sorted(maps.Keys(seen))
 }
 
-func (m model) openCommand() (model, tea.Cmd) {
+func (m model) newInput(prompt string) textinput.Model {
 	ti := textinput.New()
-	ti.Prompt = ":"
-	ti.ShowSuggestions = true
-	ti.SetSuggestions(m.commandSuggestions())
+	ti.Prompt = prompt
 	s := textinput.DefaultStyles(!m.st.light)
 	s.Focused.Prompt = s.Focused.Prompt.Foreground(col(m.st.Accent))
 	s.Focused.Suggestion = s.Focused.Suggestion.Foreground(col(m.st.Muted))
 	s.Cursor.Color = col(m.st.Accent)
 	ti.SetStyles(s)
-	ti.SetWidth(max(1, m.width-3))
-	m.cmdline = &ti
+	ti.SetWidth(max(1, m.width-len(prompt)-2))
+	return ti
+}
+
+func (m model) openCommand() (model, tea.Cmd) {
+	ti := m.newInput(":")
+	ti.ShowSuggestions = true
+	ti.SetSuggestions(m.commandSuggestions())
+	m.cmdline, m.submit = &ti, nil
+	m.err, m.info = nil, ""
+	return m, m.cmdline.Focus()
+}
+
+func (m model) openPrompt(prompt string, submit func(model, string) (model, tea.Cmd)) (model, tea.Cmd) {
+	ti := m.newInput(prompt)
+	m.cmdline, m.submit = &ti, submit
 	m.err, m.info = nil, ""
 	return m, m.cmdline.Focus()
 }
@@ -58,11 +70,14 @@ func (m model) openCommand() (model, tea.Cmd) {
 func (m model) commandKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
-		m.cmdline = nil
+		m.cmdline, m.submit = nil, nil
 		return m, nil
 	case "enter":
-		input := m.cmdline.Value()
-		m.cmdline = nil
+		input, submit := m.cmdline.Value(), m.submit
+		m.cmdline, m.submit = nil, nil
+		if submit != nil {
+			return submit(m, input)
+		}
 		return m.runCommand(input)
 	}
 	var cmd tea.Cmd

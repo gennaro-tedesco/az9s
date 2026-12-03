@@ -118,7 +118,8 @@ func (m model) homeCrumb() string {
 
 func (m model) sizeHomeList(l *list.Model) {
 	l.SetShowTitle(false)
-	l.SetSize(m.width, m.listHeight()-(homeTabsHeight-1))
+	main, _ := m.homeWidths()
+	l.SetSize(main, m.listHeight()-(homeTabsHeight-1))
 }
 
 func (m model) homeItems() []list.Item {

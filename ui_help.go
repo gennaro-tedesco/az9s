@@ -8,7 +8,7 @@ const (
 )
 
 const helpText = "# az9s\n\n" +
-	"A terminal browser for Azure subscriptions. It uses your `az login` session and only reads from Azure.\n\n" +
+	"A terminal browser for Azure subscriptions. It uses your `az login` session and only reads from Azure, except when you activate a PIM role.\n\n" +
 	"## Navigation\n\n" +
 	"Every view is a level on a stack, shown in the breadcrumb at the top.\n\n" +
 	"| Key | Action |\n|---|---|\n" +
@@ -38,6 +38,19 @@ const helpText = "# az9s\n\n" +
 	"| `r` | reload subscriptions and resources |\n\n" +
 	"`t` and `T` work in any list of resources and only cover that list. " +
 	"The type and tag filters combine, and the list title shows the active ones. Choose **All types** or **All tags** to clear one.\n\n" +
+	"## PIM roles\n\n" +
+	"On a subscription, `p` opens a panel on the right with your PIM roles on that subscription: " +
+	" active,  eligible,  selected,  activating,  waiting for approval,  failed. " +
+	"Activation asks for a justification and lasts 8 hours.\n\n" +
+	"| Key | Action |\n|---|---|\n" +
+	"| `p` | open the PIM roles of the selected subscription |\n" +
+	"| `tab` | switch between the subscriptions and the roles panel |\n" +
+	"| `space` | select / unselect an eligible role |\n" +
+	"| `a` | select / unselect every eligible role shown |\n" +
+	"| `/` | search the roles |\n" +
+	"| `enter` | activate the selected roles, or the one under the cursor |\n" +
+	"| `r` | reload the roles |\n" +
+	"| `esc` | clear the search or close the panel |\n\n" +
 	"## Command bar\n\n" +
 	"Press `:` and type a command. Suggestions appear as you type: `tab` accepts one, `enter` runs the command, `esc` cancels.\n\n" +
 	"| Command | Action |\n|---|---|\n" +
@@ -92,8 +105,13 @@ func (m model) hints() string {
 	top := m.top()
 	it, selected := m.selected()
 	var keys []string
+	if p := top.pim; p != nil && p.focus {
+		return strings.Join([]string{"tab subscriptions", "space select", "a select all", "/ search", "enter activate", "r reload", "esc close", helpHint}, " · ")
+	}
 	if len(m.stack) == 1 {
-		if m.homeFavorites {
+		if top.pim != nil {
+			keys = append(keys, "tab roles")
+		} else if m.homeFavorites {
 			keys = append(keys, "tab subscriptions")
 		} else {
 			keys = append(keys, "tab favorites")
@@ -111,6 +129,8 @@ func (m model) hints() string {
 		switch {
 		case selected && it.kind == kindBlob:
 			keys = append(keys, "p preview", "i properties")
+		case selected && it.kind == kindSubscription:
+			keys = append(keys, "p PIM roles")
 		case selected && it.kind.isResource():
 			keys = append(keys, "i details")
 		case selected && (it.kind == kindSecret || it.kind == kindSetting):

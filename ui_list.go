@@ -157,6 +157,9 @@ func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 		if selected && !m.loading && it.kind == kindBlob {
 			return m.runCached("preview|"+it.key(), m.preview(it))
 		}
+		if selected && len(m.stack) == 1 && it.kind == kindSubscription {
+			return m.openPim(it)
+		}
 	case "r":
 		if m.loading {
 			return m, nil
@@ -275,6 +278,14 @@ func (m model) enter(it item, ok bool) (model, tea.Cmd) {
 
 func (m model) updateList(msg tea.Msg) (model, tea.Cmd) {
 	top := m.top()
+	if mm, ok := msg.(tea.MouseMsg); ok && top.pim != nil {
+		if main, _ := m.homeWidths(); mm.Mouse().X >= main {
+			return m.pimMouse(msg, top.pim)
+		}
+		if _, click := msg.(tea.MouseClickMsg); click {
+			top.pim.focus = false
+		}
+	}
 	switch mm := msg.(type) {
 	case tea.MouseWheelMsg:
 		switch mm.Button {
