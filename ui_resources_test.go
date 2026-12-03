@@ -266,17 +266,64 @@ func TestToggleFavoritePersistsResourceID(t *testing.T) {
 func TestHelpToggles(t *testing.T) {
 	m := homeModel()
 	m = press(m, '?')
-	if m.top().crumb != helpCrumb || m.top().detail == nil {
-		t.Fatalf("help not opened, top crumb %q", m.top().crumb)
+	if m.help == nil || len(m.stack) != 1 {
+		t.Fatalf("help not opened, depth %d", len(m.stack))
 	}
 	m = press(m, '?')
-	if len(m.stack) != 1 {
-		t.Fatalf("? did not close help, depth %d", len(m.stack))
+	if m.help != nil {
+		t.Fatal("? did not close help")
 	}
 	m = press(m, '?')
 	m = press(m, tea.KeyEscape)
-	if len(m.stack) != 1 {
+	if m.help != nil || len(m.stack) != 1 {
 		t.Fatalf("esc did not close help, depth %d", len(m.stack))
+	}
+}
+
+func TestHelpPageTabsAndScroll(t *testing.T) {
+	m := homeModel()
+	m.height = 20
+	m = press(m, '?')
+	page := func(m model) []string { return strings.Split(ansi.Strip(m.View().Content), "\n") }
+	lines := page(m)
+	if len(lines) != m.height {
+		t.Fatalf("help has %d lines, want %d", len(lines), m.height)
+	}
+	if !strings.Contains(lines[0], "About  Keys  Commands") || lines[len(lines)-1] != helpLegend {
+		t.Fatalf("tabs or legend missing:\n%s", strings.Join(lines, "\n"))
+	}
+	about := strings.Join(page(m), "\n")
+	if m.help.tab != 0 || !strings.Contains(about, "A terminal browser for Azure subscriptions") {
+		t.Fatalf("help does not open on About:\n%s", about)
+	}
+	if strings.Contains(about, "`") || strings.Contains(about, "**") {
+		t.Fatalf("about markdown not rendered:\n%s", about)
+	}
+	m = press(m, tea.KeyRight)
+	lines = page(m)
+	if m.help.tab != 1 || !strings.Contains(lines[len(lines)-3], "more lines") {
+		t.Fatalf("right did not open a scrollable keys tab: tab %d, %q", m.help.tab, lines[len(lines)-3])
+	}
+	first := lines[2]
+	m = press(m, 'j')
+	if page(m)[2] == first {
+		t.Fatal("j did not scroll")
+	}
+	m = press(m, 'G')
+	if strings.Contains(strings.Join(page(m), "\n"), "more lines") || !strings.Contains(strings.Join(page(m), "\n"), "top / bottom") {
+		t.Fatal("G did not reach the end of the keys")
+	}
+	m = press(m, tea.KeyRight)
+	if m.help.tab != 2 || m.help.scroll != 0 || !strings.Contains(strings.Join(page(m), "\n"), ":kv") {
+		t.Fatalf("right did not open the commands tab: tab %d scroll %d", m.help.tab, m.help.scroll)
+	}
+	m = press(m, '1')
+	if m.help.tab != 0 {
+		t.Fatalf("1 went to tab %d, want About", m.help.tab)
+	}
+	m = press(m, tea.KeyLeft)
+	if m.help.tab != 2 {
+		t.Fatalf("left from About went to tab %d, want Commands", m.help.tab)
 	}
 }
 
@@ -294,38 +341,24 @@ func footer(m model) string {
 	return ansi.Strip(m.status(m.top().detail, m.top().chart, false, ""))
 }
 
-func TestFooterHintsFollowSelectedRow(t *testing.T) {
+func TestFooterShowsOnlyHelpHint(t *testing.T) {
 	m := homeModel()
-	if got := footer(m); got != "tab favorites · ? help" {
-		t.Fatalf("home on All resources: %q", got)
+	if got := footer(m); got != helpHint {
+		t.Fatalf("home: %q", got)
 	}
 	m = openRow(t, m, "sub")
 	m.top().list.Select(1)
-	if got := footer(m); got != "o portal · y copy ID · ? help" {
+	if got := footer(m); got != helpHint {
 		t.Fatalf("resource group row: %q", got)
 	}
 	m = openRow(t, m, "rg-pay")
-	if got := footer(m); got != "t type · T tag · i details · o portal · f favorite · y copy ID · ? help" {
+	if got := footer(m); got != helpHint {
 		t.Fatalf("resource row: %q", got)
 	}
-	m = press(m, 't')
-	if got := footer(m); got != "? help" {
-		t.Fatalf("type picker: %q", got)
-	}
-	m = press(press(m, 't'), '?')
-	if got := footer(m); got != "/ search · w wrap · l lines · ? help" || m.top().detail.numbers {
-		t.Fatalf("help page: %q", got)
-	}
-	m = press(m, '?')
 	m.stack = append(m.stack, level{list: m.newList(rows([]item{
-		{kind: kindBlob, title: "a.json", blob: blobRef{account: "st", container: "c", path: "a.json"}},
 		{kind: kindSecret, id: "/r/secret", title: "pw", vault: "kv"},
 	}), "mixed"), crumb: "mixed"})
-	if got := footer(m); got != "p preview · i properties · d download · y copy URL · ? help" {
-		t.Fatalf("blob row: %q", got)
-	}
-	m.top().list.Select(1)
-	if got := footer(m); got != "v reveal · o portal · y copy value · ? help" {
+	if got := footer(m); got != helpHint {
 		t.Fatalf("secret row: %q", got)
 	}
 	if m.top().list.ShowHelp() {

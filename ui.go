@@ -114,6 +114,7 @@ type model struct {
 	tagFilter        string
 	cmdline          *textinput.Model
 	submit           func(model, string) (model, tea.Cmd)
+	help             *helpView
 	spinner          spinner.Model
 	spinning         bool
 	bar              progress.Model
@@ -453,6 +454,9 @@ func (m model) busy() bool {
 	if m.loading || m.resourcesLoading || m.pending != nil || (m.dl != nil && m.dl.scanning) {
 		return true
 	}
+	if p := m.homePim(); p != nil && p.loading {
+		return true
+	}
 	return len(m.stack) > 0 && m.top().feed != nil && m.top().feed.fetching
 }
 
@@ -538,6 +542,9 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		return m.onKey(msg)
 	}
+	if m.help != nil {
+		return m.helpMouse(msg), nil
+	}
 	if m.cmdline != nil {
 		var cmd tea.Cmd
 		*m.cmdline, cmd = m.cmdline.Update(msg)
@@ -598,6 +605,9 @@ func (m model) onChart(msg chartMsg) model {
 func (m model) onKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		return m, tea.Quit
+	}
+	if m.help != nil {
+		return m.helpKey(msg)
 	}
 	if m.dl != nil {
 		if next, cmd, ok := m.downloadKey(msg); ok {
@@ -671,7 +681,8 @@ func (m model) globalKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd, bool)
 		next, cmd := m.openCommand()
 		return next, cmd, true
 	case "?":
-		return m.toggleHelp(top), nil, true
+		m.help, m.err, m.info = &helpView{}, nil, ""
+		return m, nil, true
 	case "esc":
 		return m.back(msg, top)
 	}
@@ -743,7 +754,11 @@ func (m model) View() tea.View {
 			}
 		}
 	}
-	v := tea.NewView(m.breadcrumb() + "\n" + content + "\n" + ansi.Truncate(m.status(detail, chart, fetching, loadingMore), m.width, "…"))
+	screen := m.breadcrumb() + "\n" + content + "\n" + ansi.Truncate(m.status(detail, chart, fetching, loadingMore), m.width, "…")
+	if m.help != nil {
+		screen = m.helpPage()
+	}
+	v := tea.NewView(screen)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
 	return v
@@ -772,5 +787,5 @@ func (m model) status(detail *pager, chart *chartView, fetching bool, loadingMor
 	case detail != nil && detail.query != "":
 		return detail.status()
 	}
-	return m.st.muted.Render(m.hints())
+	return m.st.muted.Render(helpHint)
 }

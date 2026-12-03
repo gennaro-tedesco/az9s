@@ -11,6 +11,8 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
+const pimGutter = 4
+
 type pimPanel struct {
 	sub     item
 	list    list.Model
@@ -35,11 +37,7 @@ type pimActivatedMsg struct {
 }
 
 func (p *pimPanel) render() {
-	title := "PIM roles · " + p.sub.title
-	if p.loading {
-		title += " · loading…"
-	}
-	p.list.Title = title
+	p.list.Title = "PIM roles · " + p.sub.title
 	items := make([]item, len(p.roles))
 	for i, it := range p.roles {
 		it.icon = roleIcon(it.role.state, p.marked[it.id])
@@ -61,29 +59,55 @@ func (m model) homeWidths() (int, int) {
 	if m.homePim() == nil {
 		return m.width, 0
 	}
-	panel := m.width / 2
-	return m.width - panel, panel
+	panel := (m.width - pimGutter) / 2
+	return m.width - panel - pimGutter, panel
+}
+
+func (m model) homeHeight() int {
+	h := m.listHeight() - (homeTabsHeight - 1)
+	if m.homePim() != nil {
+		h--
+	}
+	return max(1, h)
 }
 
 func (m model) sizePim(p *pimPanel) {
 	_, panel := m.homeWidths()
-	p.list.SetSize(max(1, panel-2), max(1, m.listHeight()-(homeTabsHeight-1)-2))
+	p.list.SetSize(max(1, panel), m.homeHeight())
 }
 
 func (m model) pimView(content string, p *pimPanel) string {
 	main, panel := m.homeWidths()
-	border := m.st.Muted
-	if p.focus {
-		border = m.st.Accent
+	left := lipgloss.NewStyle().Width(main).MaxWidth(main).Render(content)
+	view := p.list
+	panelContent := ""
+	if p.loading && len(p.roles) == 0 {
+		panelContent = view.Styles.TitleBar.Render(view.Styles.Title.Render(view.Title)) + "\n  " + m.spinner.View() + " " + m.st.muted.Render("loading PIM roles…")
+	} else {
+		if p.loading {
+			view.Title += "  " + m.spinner.View()
+		}
+		panelContent = view.View()
 	}
-	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(col(border)).
-		Render(lipgloss.NewStyle().Width(panel - 2).Render(p.list.View()))
-	return lipgloss.JoinHorizontal(lipgloss.Top, lipgloss.NewStyle().Width(main).MaxWidth(main).Render(content), box)
+	right := lipgloss.NewStyle().Width(panel).MaxWidth(panel).Height(m.homeHeight()).MaxHeight(m.homeHeight()).Render(panelContent)
+	body := lipgloss.JoinHorizontal(lipgloss.Top, left, strings.Repeat(" ", pimGutter), right)
+	return body + "\n" + m.focusLine(main, panel, p.focus)
+}
+
+func (m model) focusLine(main, panel int, right bool) string {
+	segment := func(width int, focused bool) string {
+		if !focused {
+			return strings.Repeat(" ", width)
+		}
+		return lipgloss.NewStyle().Foreground(col(m.st.Accent)).Render(strings.Repeat("─", width))
+	}
+	return segment(main, !right) + strings.Repeat(" ", pimGutter) + segment(panel, right)
 }
 
 func (m model) openPim(sub item) (model, tea.Cmd) {
 	p := &pimPanel{sub: sub, marked: map[string]bool{}, focus: true, loading: true}
 	p.list = m.newList(nil, "")
+	p.list.SetStatusBarItemName("role", "roles")
 	m.stack[0].pim = p
 	m.sizeHomeList(&m.stack[0].list)
 	m.sizePim(p)
@@ -267,7 +291,7 @@ func (m model) pimMouse(msg tea.Msg, p *pimPanel) (model, tea.Cmd) {
 			return m, nil
 		}
 		p.focus = true
-		if idx, ok := rowAt(p.list, mm.Y-homeTabsHeight-1); ok && p.list.FilterState() != list.Filtering {
+		if idx, ok := rowAt(p.list, mm.Y-homeTabsHeight); ok && p.list.FilterState() != list.Filtering {
 			p.list.Select(idx)
 		}
 	}

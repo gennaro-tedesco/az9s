@@ -96,17 +96,24 @@ func (m model) savedItems(ids []string) []item {
 	return items
 }
 
-func (m model) homeTabs() string {
-	subscriptions, favorites := m.st.tabOn, m.st.tab
-	if m.homeFavorites {
-		subscriptions, favorites = favorites, subscriptions
+func (m model) tabBar(titles []string, active int) string {
+	tabs := make([]string, len(titles))
+	for i, title := range titles {
+		style := m.st.tab
+		if i == active {
+			style = m.st.tabOn
+		}
+		tabs[i] = style.Render(title)
 	}
-	tabs := lipgloss.JoinHorizontal(
-		lipgloss.Top,
-		subscriptions.Render("Subscriptions"),
-		favorites.Render("Favorites"),
-	)
-	return lipgloss.NewStyle().MarginLeft(1).Render(tabs)
+	return lipgloss.NewStyle().MarginLeft(1).Render(lipgloss.JoinHorizontal(lipgloss.Top, tabs...))
+}
+
+func (m model) homeTabs() string {
+	active := 0
+	if m.homeFavorites {
+		active = 1
+	}
+	return m.tabBar([]string{"Subscriptions", "Favorites"}, active)
 }
 
 func (m model) homeCrumb() string {
@@ -119,7 +126,7 @@ func (m model) homeCrumb() string {
 func (m model) sizeHomeList(l *list.Model) {
 	l.SetShowTitle(false)
 	main, _ := m.homeWidths()
-	l.SetSize(main, m.listHeight()-(homeTabsHeight-1))
+	l.SetSize(main, m.homeHeight())
 }
 
 func (m model) homeItems() []list.Item {

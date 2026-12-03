@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func fakeToken(payload string) string {
@@ -51,36 +53,47 @@ func assignment(scope, def, name string, end *time.Time) *armauthorization.RoleA
 	}}
 }
 
-func TestPimRolesKeepSubscriptionScopeAndMerge(t *testing.T) {
+func TestPimRolesKeepSubscriptionAndBelowAndMerge(t *testing.T) {
 	scope := "/subscriptions/s1"
+	rg := scope + "/resourceGroups/rg"
+	vault1 := rg + "/providers/Microsoft.KeyVault/vaults/coba-weu-prodvault"
+	vault2 := rg + "/providers/Microsoft.KeyVault/vaults/finlink-prodvaultweu"
 	end := time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
 	eligible := eligibleRoles(scope, []*armauthorization.RoleEligibilityScheduleInstance{
 		eligibility(scope, "/def/reader", "Reader", scope+"/providers/Microsoft.Authorization/roleEligibilitySchedules/e-reader"),
 		eligibility("/SUBSCRIPTIONS/S1", "/def/contrib", "Contributor", "x/e-contrib"),
-		eligibility(scope+"/resourceGroups/rg", "/def/owner", "Owner", "x/e-owner"),
+		eligibility(rg, "/def/owner", "Owner", "x/e-owner"),
+		eligibility(vault1, "/def/kvsu", "Key Vault Secrets User", "x/e-kv1"),
+		eligibility(vault2, "/def/kvsu", "Key Vault Secrets User", "x/e-kv2"),
 		eligibility("/providers/Microsoft.Management/managementGroups/mg", "/def/admin", "Admin", "x/e-admin"),
+		eligibility("/subscriptions/s10", "/def/reader", "Reader", "x/e-other"),
 	})
 	active := activeRoles(scope, []*armauthorization.RoleAssignmentScheduleInstance{
 		assignment(scope, "/def/contrib", "Contributor", &end),
 		assignment(scope, "/def/billing", "Billing Reader", nil),
-		assignment(scope+"/resourceGroups/rg", "/def/owner", "Owner", nil),
+		assignment(rg, "/def/owner", "Owner", nil),
+		assignment("/subscriptions/s10", "/def/billing", "Billing Reader", nil),
 	})
 	got := mergeRoles(append(eligible, active...))
 	want := []struct {
-		title, eligibility string
-		state              roleState
-		selectable         bool
+		title, eligibility, scope, definition string
+		state                                 roleState
+		selectable                            bool
 	}{
-		{"Billing Reader", "", roleActive, false},
-		{"Contributor", "e-contrib", roleActive, false},
-		{"Reader", "e-reader", roleEligible, true},
+		{"Billing Reader", "", scope, "/def/billing", roleActive, false},
+		{"Contributor", "e-contrib", scope, "/def/contrib", roleActive, false},
+		{"Key Vault Secrets User", "e-kv1", vault1, "/def/kvsu", roleEligible, true},
+		{"Key Vault Secrets User", "e-kv2", vault2, "/def/kvsu", roleEligible, true},
+		{"Owner", "e-owner", rg, "/def/owner", roleActive, false},
+		{"Reader", "e-reader", scope, "/def/reader", roleEligible, true},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d roles %v, want %d", len(got), titles(got), len(want))
 	}
 	for i, w := range want {
 		g := got[i]
-		if g.title != w.title || g.role.eligibility != w.eligibility || g.role.state != w.state || g.role.selectable() != w.selectable || g.kind != kindRole {
+		if g.title != w.title || g.role.eligibility != w.eligibility || !strings.EqualFold(g.role.scope, w.scope) || g.role.definition != w.definition ||
+			g.role.state != w.state || g.role.selectable() != w.selectable || g.kind != kindRole {
 			t.Errorf("role %d = %+v, want %+v", i, g, w)
 		}
 	}
@@ -158,7 +171,7 @@ func TestPimPanelKeys(t *testing.T) {
 	if p == nil || !p.focus || p.sub.subscription != "s1" {
 		t.Fatalf("p on a subscription did not open a focused panel: %+v", p)
 	}
-	if main, panel := m.homeWidths(); main+panel != m.width || panel == 0 {
+	if main, panel := m.homeWidths(); main+pimGutter+panel != m.width || panel == 0 {
 		t.Errorf("widths = %d + %d, want them to fill %d", main, panel, m.width)
 	}
 	next, _ := m.Update(pimRolesMsg{sub: "s1", items: testPanel().roles})
@@ -209,6 +222,56 @@ func TestPimPanelKeys(t *testing.T) {
 	}
 	if main, _ := m.homeWidths(); main != m.width {
 		t.Errorf("main list width after close = %d, want %d", main, m.width)
+	}
+}
+
+func TestPimPanelShowsSpinnerWhileLoading(t *testing.T) {
+	m := homeModel()
+	m.top().list.Select(1)
+	m = press(m, 'p')
+	if !m.busy() || !strings.Contains(ansi.Strip(m.View().Content), "loading PIM roles…") {
+		t.Fatalf("no loading state while roles load:\n%s", ansi.Strip(m.View().Content))
+	}
+	if !strings.Contains(m.View().Content, m.spinner.View()) {
+		t.Fatal("spinner not shown in the panel")
+	}
+	next, _ := m.Update(pimRolesMsg{sub: "s1", items: testPanel().roles})
+	m = next.(model)
+	if m.busy() || strings.Contains(ansi.Strip(m.View().Content), "loading PIM roles") {
+		t.Fatal("loading state kept after the roles arrived")
+	}
+	m = press(m, 'r')
+	if !m.busy() || !strings.Contains(ansi.Strip(m.View().Content), "Contributor") {
+		t.Fatal("reload must spin while keeping the current roles")
+	}
+}
+
+func TestPimFocusLineShowsActivePane(t *testing.T) {
+	m := homeModel()
+	m.top().list.Select(1)
+	m = press(m, 'p')
+	main, panel := m.homeWidths()
+	focusLine := func(m model) string {
+		lines := strings.Split(ansi.Strip(m.View().Content), "\n")
+		return lines[len(lines)-2]
+	}
+	if got, want := focusLine(m), strings.Repeat(" ", main+pimGutter)+strings.Repeat("─", panel); got != want {
+		t.Fatalf("focus line = %q, want the panel highlighted", got)
+	}
+	m = press(m, tea.KeyTab)
+	if got, want := focusLine(m), strings.Repeat("─", main)+strings.Repeat(" ", pimGutter+panel); got != want {
+		t.Fatalf("focus line = %q, want the subscriptions highlighted", got)
+	}
+	view := ansi.Strip(m.View().Content)
+	if strings.ContainsAny(view, "╭╮╰╯") {
+		t.Error("panel border still rendered")
+	}
+	if got := len(strings.Split(view, "\n")); got != m.height {
+		t.Errorf("view has %d lines, want %d", got, m.height)
+	}
+	m = press(m, tea.KeyEscape)
+	if strings.Contains(ansi.Strip(m.View().Content), "─") {
+		t.Error("focus line still shown after closing the panel")
 	}
 }
 

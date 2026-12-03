@@ -42,6 +42,7 @@ const (
 )
 
 type roleRef struct {
+	definition  string
 	eligibility string
 	scope       string
 	state       roleState
@@ -121,6 +122,11 @@ func (az *azure) pimRoles(ctx context.Context, sub string) ([]item, error) {
 	return mergeRoles(items), nil
 }
 
+func inScope(scope, sub string) bool {
+	scope, sub = strings.ToLower(scope), strings.ToLower(sub)
+	return scope == sub || strings.HasPrefix(scope, sub+"/")
+}
+
 func roleName(p *armauthorization.ExpandedProperties) string {
 	if p == nil || p.RoleDefinition == nil {
 		return ""
@@ -131,7 +137,7 @@ func roleName(p *armauthorization.ExpandedProperties) string {
 func eligibleRoles(scope string, values []*armauthorization.RoleEligibilityScheduleInstance) []item {
 	var items []item
 	for _, v := range values {
-		if v == nil || v.Properties == nil || !strings.EqualFold(deref(v.Properties.Scope), scope) {
+		if v == nil || v.Properties == nil || !inScope(deref(v.Properties.Scope), scope) {
 			continue
 		}
 		p := v.Properties
@@ -139,8 +145,8 @@ func eligibleRoles(scope string, values []*armauthorization.RoleEligibilitySched
 			kind:  kindRole,
 			title: roleName(p.ExpandedProperties),
 			desc:  "eligible",
-			id:    deref(p.RoleDefinitionID),
-			role:  roleRef{eligibility: path.Base(deref(p.RoleEligibilityScheduleID)), scope: scope, state: roleEligible},
+			id:    strings.ToLower(deref(p.Scope) + "|" + deref(p.RoleDefinitionID)),
+			role:  roleRef{definition: deref(p.RoleDefinitionID), eligibility: path.Base(deref(p.RoleEligibilityScheduleID)), scope: deref(p.Scope), state: roleEligible},
 		})
 	}
 	return items
@@ -149,7 +155,7 @@ func eligibleRoles(scope string, values []*armauthorization.RoleEligibilitySched
 func activeRoles(scope string, values []*armauthorization.RoleAssignmentScheduleInstance) []item {
 	var items []item
 	for _, v := range values {
-		if v == nil || v.Properties == nil || !strings.EqualFold(deref(v.Properties.Scope), scope) {
+		if v == nil || v.Properties == nil || !inScope(deref(v.Properties.Scope), scope) {
 			continue
 		}
 		p := v.Properties
@@ -161,8 +167,8 @@ func activeRoles(scope string, values []*armauthorization.RoleAssignmentSchedule
 			kind:  kindRole,
 			title: roleName(p.ExpandedProperties),
 			desc:  desc,
-			id:    deref(p.RoleDefinitionID),
-			role:  roleRef{scope: scope, state: roleActive},
+			id:    strings.ToLower(deref(p.Scope) + "|" + deref(p.RoleDefinitionID)),
+			role:  roleRef{definition: deref(p.RoleDefinitionID), scope: deref(p.Scope), state: roleActive},
 		})
 	}
 	return items
@@ -205,7 +211,7 @@ func (az *azure) activate(ctx context.Context, role item, justification string) 
 	resp, err := client.Create(ctx, role.role.scope, uuid.NewString(), armauthorization.RoleAssignmentScheduleRequest{
 		Properties: &armauthorization.RoleAssignmentScheduleRequestProperties{
 			PrincipalID:                     to.Ptr(principal),
-			RoleDefinitionID:                to.Ptr(role.id),
+			RoleDefinitionID:                to.Ptr(role.role.definition),
 			LinkedRoleEligibilityScheduleID: to.Ptr(role.role.eligibility),
 			RequestType:                     to.Ptr(armauthorization.RequestTypeSelfActivate),
 			Justification:                   to.Ptr(justification),
