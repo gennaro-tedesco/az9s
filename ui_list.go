@@ -158,6 +158,9 @@ func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 			return m.runCached("preview|"+it.key(), m.preview(it))
 		}
 		if selected && len(m.stack) == 1 && it.kind == kindSubscription {
+			if p := m.homePim(); p != nil && p.sub.subscription == it.subscription {
+				return m.closePim(), nil
+			}
 			return m.openPim(it)
 		}
 	case "r":

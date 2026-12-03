@@ -76,7 +76,9 @@ func (m model) subscriptionItems() []list.Item {
 	all.desc = fmt.Sprintf("%d resources across %d subscriptions", len(m.allItems), len(m.subs))
 	items := []item{all}
 	for _, s := range m.subs {
-		s.right = fmt.Sprintf("%d resource groups", len(groupItems(s.subscription, m.resources[s.subscription]))-1)
+		if m.homePim() == nil {
+			s.right = fmt.Sprintf("%d resource groups", len(groupItems(s.subscription, m.resources[s.subscription]))-1)
+		}
 		items = append(items, s)
 	}
 	return rows(items)

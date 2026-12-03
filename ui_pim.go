@@ -111,6 +111,7 @@ func (m model) openPim(sub item) (model, tea.Cmd) {
 	m.stack[0].pim = p
 	m.sizeHomeList(&m.stack[0].list)
 	m.sizePim(p)
+	m.refreshHome()
 	p.render()
 	m.err, m.info = nil, ""
 	return m, m.loadPim(sub.subscription, false)
@@ -119,7 +120,18 @@ func (m model) openPim(sub item) (model, tea.Cmd) {
 func (m model) closePim() model {
 	m.stack[0].pim = nil
 	m.sizeHomeList(&m.stack[0].list)
+	m.refreshHome()
 	return m
+}
+
+func (m model) refreshHome() {
+	if m.homeFavorites {
+		return
+	}
+	l := &m.stack[0].list
+	current := selectedKey(*l)
+	setItemsNow(l, m.homeItems())
+	selectKey(l, current)
 }
 
 func (m model) loadPim(sub string, keep bool) tea.Cmd {
@@ -247,6 +259,8 @@ func (m model) pimKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd, bool) {
 	switch msg.String() {
 	case "q", "?", ":":
 		return m, nil, false
+	case "p":
+		return m.closePim(), nil, true
 	case "space":
 		p.toggleCurrent()
 		return m, nil, true

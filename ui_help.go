@@ -57,14 +57,14 @@ var helpKeys = []helpGroup{
 		{"r", "reload subscriptions and resources"},
 	}},
 	{"PIM roles", []helpEntry{
-		{"p", "open the PIM roles of the selected subscription"},
+		{"p", "open / close the PIM roles of the selected subscription"},
 		{"tab", "switch between subscriptions and roles"},
 		{"space", "select / unselect an eligible role"},
 		{"a", "select / unselect every eligible role shown"},
 		{"/", "search the roles"},
 		{"enter", "activate the selected roles for 8h, asks for a justification"},
 		{"r", "reload the roles"},
-		{"esc", "clear the search · close the panel"},
+		{"esc", "clear the search · close the panel (p closes it too)"},
 	}},
 	{"PIM icons", []helpEntry{
 		{iconRoleOn, "active"},
@@ -138,7 +138,7 @@ const helpAbout = "# az9s\n\n" +
 	"- **Service Bus and Event Hubs**: list queues, topics, topic subscriptions and event hubs; open one to see its message chart.\n" +
 	"- **Any other resource**: `enter` shows its full JSON.\n\n" +
 	"## PIM roles\n\n" +
-	"`p` on a subscription opens your PIM roles on the subscription and on its resource groups and resources. " +
+	"`p` on a subscription opens your PIM roles on the subscription and on its resource groups and resources; `p` again closes the panel. " +
 	"Activation asks for a justification and lasts 8 hours.\n\n" +
 	"## Configuration\n\n" +
 	"Run `az9s --theme` to list themes and `az9s --theme <name>` to set one. " +

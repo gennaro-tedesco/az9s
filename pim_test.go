@@ -275,6 +275,32 @@ func TestPimFocusLineShowsActivePane(t *testing.T) {
 	}
 }
 
+func TestPimPanelTogglesAndHidesGroupCounts(t *testing.T) {
+	m := homeModel()
+	m.top().list.Select(1)
+	right := func(m model) string { return m.top().list.SelectedItem().(item).right }
+	if right(m) == "" {
+		t.Fatal("subscription row has no resource group count before the panel opens")
+	}
+	m = press(m, 'p')
+	if m.homePim() == nil || right(m) != "" {
+		t.Fatalf("panel open: pim=%v right=%q, want the count hidden", m.homePim() != nil, right(m))
+	}
+	if strings.Contains(ansi.Strip(m.View().Content), "resource groups") {
+		t.Fatal("resource group count still rendered with the panel open")
+	}
+	m = press(m, 'p')
+	if m.homePim() != nil || right(m) == "" || m.top().list.Index() != 1 {
+		t.Fatalf("p in the panel did not close it and restore the count: pim=%v right=%q index=%d", m.homePim() != nil, right(m), m.top().list.Index())
+	}
+	m = press(m, 'p')
+	m = press(m, tea.KeyTab)
+	m = press(m, 'p')
+	if m.homePim() != nil {
+		t.Fatal("p on the open subscription from the list did not close the panel")
+	}
+}
+
 func TestPimPanelSelection(t *testing.T) {
 	p := testPanel()
 	p.toggleAll()
