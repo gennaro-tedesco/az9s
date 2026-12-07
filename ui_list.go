@@ -29,9 +29,12 @@ type delegate struct {
 }
 
 func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
-	right := ""
+	right, note := "", ""
 	if it, ok := li.(item); ok {
 		right = it.right
+		if it.role.note != "" {
+			note = " " + d.muted.Italic(true).Render("("+it.role.note+")")
+		}
 		switch it.kind {
 		case kindContainer, kindFolder:
 			right = d.counts[it.blob.key()]
@@ -41,14 +44,15 @@ func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 				right = ansi.Truncate(strings.Join(strings.Fields(v), " "), m.Width()/2, "…")
 			}
 		}
-		if right != "" {
-			it.title = ansi.Truncate(it.title, m.Width()-rowIndent-lipgloss.Width(it.icon+"  ")-lipgloss.Width(right)-2, "…")
+		if right != "" || note != "" {
+			it.title = ansi.Truncate(it.title, m.Width()-rowIndent-lipgloss.Width(it.icon+"  ")-lipgloss.Width(right)-lipgloss.Width(note)-2, "…")
 			li = it
 		}
 	}
 	var b strings.Builder
 	d.DefaultDelegate.Render(&b, m, index, li)
 	lines := strings.Split(b.String(), "\n")
+	lines[0] += note
 	if gap := m.Width() - lipgloss.Width(lines[0]) - lipgloss.Width(right) - 1; right != "" && gap > 0 {
 		lines[0] += strings.Repeat(" ", gap) + d.muted.Render(right)
 	}
@@ -288,6 +292,11 @@ func (m model) updateList(msg tea.Msg) (model, tea.Cmd) {
 		if _, click := msg.(tea.MouseClickMsg); click {
 			top.pim.focus = false
 		}
+	}
+	if _, ok := msg.(list.FilterMatchesMsg); ok && top.pim != nil && top.pim.focus {
+		var cmd tea.Cmd
+		top.pim.list, cmd = top.pim.list.Update(msg)
+		return m, cmd
 	}
 	switch mm := msg.(type) {
 	case tea.MouseWheelMsg:

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -46,6 +47,7 @@ type roleRef struct {
 	eligibility string
 	scope       string
 	state       roleState
+	note        string
 }
 
 func (r roleRef) selectable() bool {
@@ -106,16 +108,20 @@ func (az *azure) pimRoles(ctx context.Context, sub string) ([]item, error) {
 	if err != nil {
 		return nil, err
 	}
-	items, err := collect(ctx, parallel(
-		pagesOf(eligible.NewListForScopePager(scope, &armauthorization.RoleEligibilityScheduleInstancesClientListForScopeOptions{Filter: to.Ptr(pimAsTarget)}),
-			func(page armauthorization.RoleEligibilityScheduleInstancesClientListForScopeResponse) []item {
-				return eligibleRoles(scope, page.Value)
-			}),
-		pagesOf(active.NewListForScopePager(scope, &armauthorization.RoleAssignmentScheduleInstancesClientListForScopeOptions{Filter: to.Ptr(pimAsTarget)}),
-			func(page armauthorization.RoleAssignmentScheduleInstancesClientListForScopeResponse) []item {
-				return activeRoles(scope, page.Value)
-			}),
-	))
+	var pages []pageFunc
+	for _, at := range []string{"", scope} {
+		pages = append(pages,
+			pagesOf(eligible.NewListForScopePager(at, &armauthorization.RoleEligibilityScheduleInstancesClientListForScopeOptions{Filter: to.Ptr(pimAsTarget)}),
+				func(page armauthorization.RoleEligibilityScheduleInstancesClientListForScopeResponse) []item {
+					return eligibleRoles(scope, page.Value)
+				}),
+			pagesOf(active.NewListForScopePager(at, &armauthorization.RoleAssignmentScheduleInstancesClientListForScopeOptions{Filter: to.Ptr(pimAsTarget)}),
+				func(page armauthorization.RoleAssignmentScheduleInstancesClientListForScopeResponse) []item {
+					return activeRoles(scope, page.Value)
+				}),
+		)
+	}
+	items, err := collect(ctx, parallel(pages...))
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +131,21 @@ func (az *azure) pimRoles(ctx context.Context, sub string) ([]item, error) {
 func inScope(scope, sub string) bool {
 	scope, sub = strings.ToLower(scope), strings.ToLower(sub)
 	return scope == sub || strings.HasPrefix(scope, sub+"/")
+}
+
+func scopeLabel(scope string) string {
+	id, err := arm.ParseResourceID(scope)
+	if err != nil {
+		return scope
+	}
+	var names []string
+	for ; id != nil && id.ResourceType.String() != arm.SubscriptionResourceType.String(); id = id.Parent {
+		names = append(names, id.Name)
+	}
+	if len(names) == 0 {
+		return "subscription"
+	}
+	return strings.Join(names, " · ")
 }
 
 func roleName(p *armauthorization.ExpandedProperties) string {
@@ -144,7 +165,7 @@ func eligibleRoles(scope string, values []*armauthorization.RoleEligibilitySched
 		items = append(items, item{
 			kind:  kindRole,
 			title: roleName(p.ExpandedProperties),
-			desc:  "eligible",
+			desc:  scopeLabel(deref(p.Scope)),
 			id:    strings.ToLower(deref(p.Scope) + "|" + deref(p.RoleDefinitionID)),
 			role:  roleRef{definition: deref(p.RoleDefinitionID), eligibility: path.Base(deref(p.RoleEligibilityScheduleID)), scope: deref(p.Scope), state: roleEligible},
 		})
@@ -159,16 +180,16 @@ func activeRoles(scope string, values []*armauthorization.RoleAssignmentSchedule
 			continue
 		}
 		p := v.Properties
-		desc := "active · permanent"
+		note := ""
 		if p.EndDateTime != nil {
-			desc = "active until " + p.EndDateTime.Local().Format(timeLayout)
+			note = "until " + p.EndDateTime.Local().Format(timeLayout)
 		}
 		items = append(items, item{
 			kind:  kindRole,
 			title: roleName(p.ExpandedProperties),
-			desc:  desc,
+			desc:  scopeLabel(deref(p.Scope)),
 			id:    strings.ToLower(deref(p.Scope) + "|" + deref(p.RoleDefinitionID)),
-			role:  roleRef{definition: deref(p.RoleDefinitionID), scope: deref(p.Scope), state: roleActive},
+			role:  roleRef{definition: deref(p.RoleDefinitionID), scope: deref(p.Scope), state: roleActive, note: note},
 		})
 	}
 	return items

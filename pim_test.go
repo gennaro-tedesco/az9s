@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -97,11 +98,25 @@ func TestPimRolesKeepSubscriptionAndBelowAndMerge(t *testing.T) {
 			t.Errorf("role %d = %+v, want %+v", i, g, w)
 		}
 	}
-	if got[0].desc != "active · permanent" {
+	if got[0].desc != "subscription" {
 		t.Errorf("permanent role desc = %q", got[0].desc)
 	}
-	if got[1].desc != "active until "+end.Local().Format(timeLayout) {
-		t.Errorf("timed role desc = %q", got[1].desc)
+	if got[1].desc != "subscription" || got[1].role.note != "until "+end.Local().Format(timeLayout) {
+		t.Errorf("timed role desc = %q, note = %q", got[1].desc, got[1].role.note)
+	}
+}
+
+func TestScopeLabel(t *testing.T) {
+	cases := map[string]string{
+		"/subscriptions/s1":                   "subscription",
+		"/subscriptions/s1/resourceGroups/rg": "rg",
+		"/subscriptions/s1/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/kv/secrets/elk": "elk · kv · rg",
+		"": "",
+	}
+	for scope, want := range cases {
+		if got := scopeLabel(scope); got != want {
+			t.Errorf("scopeLabel(%q) = %q, want %q", scope, got, want)
+		}
 	}
 }
 
@@ -208,7 +223,7 @@ func TestPimPanelKeys(t *testing.T) {
 	}
 	next, _ = m.Update(pimActivatedMsg{sub: "s1", ids: []string{"/def/contrib"}, states: []roleState{rolePending}, notes: []string{"waiting for approval"}})
 	m = next.(model)
-	if r := m.homePim().roles[0]; r.role.state != rolePending || r.desc != "waiting for approval" {
+	if r := m.homePim().roles[0]; r.role.state != rolePending || r.role.note != "waiting for approval" {
 		t.Errorf("activation result not applied: %+v", r)
 	}
 	next, _ = m.Update(pimRolesMsg{sub: "s1", items: testPanel().roles, keep: true})
@@ -323,4 +338,81 @@ func TestPimPanelSelection(t *testing.T) {
 	if got := titles(p.targets()); len(got) != 1 || got[0] != "Contributor" {
 		t.Errorf("targets without marks = %v, want the role under the cursor", got)
 	}
+}
+
+func settleCmd(m model, cmd tea.Cmd) model {
+	if cmd == nil {
+		return m
+	}
+	done := make(chan tea.Msg, 1)
+	go func() { done <- cmd() }()
+	select {
+	case msg := <-done:
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, c := range batch {
+				m = settleCmd(m, c)
+			}
+			return m
+		}
+		if msg == nil {
+			return m
+		}
+		next, more := m.Update(msg)
+		return settleCmd(next.(model), more)
+	case <-time.After(50 * time.Millisecond):
+		return m
+	}
+}
+
+func TestPimSearchMatchesNameAndScope(t *testing.T) {
+	m := homeModel()
+	m.top().list.Select(1)
+	m = press(m, 'p')
+	rg := "/subscriptions/s1/resourceGroups/aictx-rg"
+	next, _ := m.Update(pimRolesMsg{sub: "s1", items: []item{
+		{kind: kindRole, title: "Reader", id: "a", role: roleRef{scope: "/subscriptions/s1"}},
+		{kind: kindRole, title: "Reader", id: "b", role: roleRef{scope: rg}},
+		{kind: kindRole, title: "Key Vault Secrets User", id: "c", role: roleRef{scope: rg + "/providers/Microsoft.KeyVault/vaults/kv"}},
+	}})
+	m = next.(model)
+	for _, c := range []struct {
+		term string
+		want []string
+	}{
+		{"reader", []string{"a", "b"}},
+		{"aictx", []string{"b", "c"}},
+		{"reader aictx", []string{"b"}},
+	} {
+		m = press(m, '/')
+		for _, r := range c.term {
+			next, cmd := m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+			m = settleCmd(next.(model), cmd)
+		}
+		var got []string
+		for _, li := range m.homePim().list.VisibleItems() {
+			got = append(got, li.(item).id)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("search %q = %v, want %v", c.term, got, c.want)
+		}
+		m = press(m, tea.KeyEscape)
+	}
+}
+
+func TestPimRowShowsNoteNextToName(t *testing.T) {
+	p := testPanel()
+	p.list.SetSize(60, 20)
+	p.roles[1].role.note = "until 2026-12-07 19:01"
+	p.roles[1].desc = scopeLabel("/subscriptions/s1/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/kv")
+	p.render()
+	lines := strings.Split(ansi.Strip(p.list.View()), "\n")
+	for i, l := range lines {
+		if strings.Contains(l, "Owner") {
+			if !strings.Contains(l, "Owner (until 2026-12-07 19:01)") || !strings.Contains(lines[i+1], "kv · rg") {
+				t.Errorf("row = %q / %q", l, lines[i+1])
+			}
+			return
+		}
+	}
+	t.Fatalf("Owner row not rendered:\n%s", strings.Join(lines, "\n"))
 }

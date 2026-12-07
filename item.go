@@ -151,7 +151,12 @@ type item struct {
 
 func (i item) Title() string       { return i.icon + "  " + i.title }
 func (i item) Description() string { return i.desc }
-func (i item) FilterValue() string { return i.title }
+func (i item) FilterValue() string {
+	if i.kind == kindRole {
+		return i.title + " " + scopeLabel(i.role.scope)
+	}
+	return i.title
+}
 
 func (i item) key() string {
 	return fmt.Sprint(i.kind, "|", i.id, "|", i.subscription, "|", i.group, "|", i.vault, "|", i.blob.key(), "|", i.entity, "|", i.site.name, "|", i.site.slot, "|", i.typ, "|", i.title)

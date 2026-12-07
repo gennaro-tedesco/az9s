@@ -160,7 +160,7 @@ func (m model) onPimRoles(msg pimRolesMsg) (model, tea.Cmd) {
 		}
 		for i, it := range msg.items {
 			if old, ok := prev[it.id]; ok && it.role.state == roleEligible && old.role.state != roleEligible {
-				msg.items[i].role.state, msg.items[i].desc = old.role.state, old.desc
+				msg.items[i].role.state, msg.items[i].role.note = old.role.state, old.role.note
 			}
 		}
 	}
@@ -344,7 +344,7 @@ func (m model) activatePim(sub string, ids []string, justification string) (mode
 	var targets []item
 	for i, it := range p.roles {
 		if wanted[it.id] && it.role.selectable() {
-			p.roles[i].role.state, p.roles[i].desc = roleProvisioning, "activating…"
+			p.roles[i].role.state, p.roles[i].role.note = roleProvisioning, "activating…"
 			targets = append(targets, it)
 			delete(p.marked, it.id)
 		}
@@ -374,7 +374,7 @@ func (m model) onPimActivated(msg pimActivatedMsg) (model, tea.Cmd) {
 	for i, id := range msg.ids {
 		for j := range p.roles {
 			if p.roles[j].id == id {
-				p.roles[j].role.state, p.roles[j].desc = msg.states[i], msg.notes[i]
+				p.roles[j].role.state, p.roles[j].role.note = msg.states[i], msg.notes[i]
 			}
 		}
 	}
