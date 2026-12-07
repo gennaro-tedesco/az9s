@@ -429,3 +429,19 @@ func TestPimRowShowsNoteNextToName(t *testing.T) {
 	}
 	t.Fatalf("Owner row not rendered:\n%s", strings.Join(lines, "\n"))
 }
+
+func TestPimFilterAcceptsPaste(t *testing.T) {
+	m := homeModel()
+	m.top().list.Select(1)
+	m = press(m, 'p')
+	m = rolesArrived(m, testPanel().roles, false)
+	m = press(m, '/')
+	next, _ := m.Update(tea.PasteMsg{Content: "Owner"})
+	m = next.(model)
+	if got := m.homePim().list.FilterInput.Value(); got != "Owner" {
+		t.Errorf("pasted text in the PIM filter = %q, want %q", got, "Owner")
+	}
+	if got := m.top().list.FilterInput.Value(); got != "" {
+		t.Errorf("paste leaked into the main list filter: %q", got)
+	}
+}

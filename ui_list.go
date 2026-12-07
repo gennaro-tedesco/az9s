@@ -293,10 +293,13 @@ func (m model) updateList(msg tea.Msg) (model, tea.Cmd) {
 			top.pim.focus = false
 		}
 	}
-	if _, ok := msg.(list.FilterMatchesMsg); ok && top.pim != nil && top.pim.focus {
-		var cmd tea.Cmd
-		top.pim.list, cmd = top.pim.list.Update(msg)
-		return m, cmd
+	if top.pim != nil && top.pim.focus {
+		switch msg.(type) {
+		case list.FilterMatchesMsg, tea.PasteMsg:
+			var cmd tea.Cmd
+			top.pim.list, cmd = top.pim.list.Update(msg)
+			return m, cmd
+		}
 	}
 	switch mm := msg.(type) {
 	case tea.MouseWheelMsg:
