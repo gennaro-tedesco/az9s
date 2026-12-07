@@ -54,13 +54,14 @@ func assignment(scope, def, name string, end *time.Time) *armauthorization.RoleA
 	}}
 }
 
-func TestPimRolesKeepSubscriptionAndBelowAndMerge(t *testing.T) {
+func TestPimRolesKeepAllScopesAndMerge(t *testing.T) {
+	subs := map[string]string{"s1": "sub one"}
 	scope := "/subscriptions/s1"
 	rg := scope + "/resourceGroups/rg"
 	vault1 := rg + "/providers/Microsoft.KeyVault/vaults/coba-weu-prodvault"
 	vault2 := rg + "/providers/Microsoft.KeyVault/vaults/finlink-prodvaultweu"
 	end := time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
-	eligible := eligibleRoles(scope, []*armauthorization.RoleEligibilityScheduleInstance{
+	eligible := eligibleRoles(subs, []*armauthorization.RoleEligibilityScheduleInstance{
 		eligibility(scope, "/def/reader", "Reader", scope+"/providers/Microsoft.Authorization/roleEligibilitySchedules/e-reader"),
 		eligibility("/SUBSCRIPTIONS/S1", "/def/contrib", "Contributor", "x/e-contrib"),
 		eligibility(rg, "/def/owner", "Owner", "x/e-owner"),
@@ -69,7 +70,7 @@ func TestPimRolesKeepSubscriptionAndBelowAndMerge(t *testing.T) {
 		eligibility("/providers/Microsoft.Management/managementGroups/mg", "/def/admin", "Admin", "x/e-admin"),
 		eligibility("/subscriptions/s10", "/def/reader", "Reader", "x/e-other"),
 	})
-	active := activeRoles(scope, []*armauthorization.RoleAssignmentScheduleInstance{
+	active := activeRoles(subs, []*armauthorization.RoleAssignmentScheduleInstance{
 		assignment(scope, "/def/contrib", "Contributor", &end),
 		assignment(scope, "/def/billing", "Billing Reader", nil),
 		assignment(rg, "/def/owner", "Owner", nil),
@@ -81,12 +82,15 @@ func TestPimRolesKeepSubscriptionAndBelowAndMerge(t *testing.T) {
 		state                                 roleState
 		selectable                            bool
 	}{
+		{"Admin", "e-admin", "/providers/Microsoft.Management/managementGroups/mg", "/def/admin", roleEligible, true},
 		{"Billing Reader", "", scope, "/def/billing", roleActive, false},
+		{"Billing Reader", "", "/subscriptions/s10", "/def/billing", roleActive, false},
 		{"Contributor", "e-contrib", scope, "/def/contrib", roleActive, false},
 		{"Key Vault Secrets User", "e-kv1", vault1, "/def/kvsu", roleEligible, true},
 		{"Key Vault Secrets User", "e-kv2", vault2, "/def/kvsu", roleEligible, true},
 		{"Owner", "e-owner", rg, "/def/owner", roleActive, false},
 		{"Reader", "e-reader", scope, "/def/reader", roleEligible, true},
+		{"Reader", "e-other", "/subscriptions/s10", "/def/reader", roleEligible, true},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d roles %v, want %d", len(got), titles(got), len(want))
@@ -98,11 +102,11 @@ func TestPimRolesKeepSubscriptionAndBelowAndMerge(t *testing.T) {
 			t.Errorf("role %d = %+v, want %+v", i, g, w)
 		}
 	}
-	if got[0].desc != "subscription" {
-		t.Errorf("permanent role desc = %q", got[0].desc)
+	if got[1].desc != "sub one" || got[2].desc != "s10" {
+		t.Errorf("subscription label = %q, unknown subscription label = %q", got[1].desc, got[2].desc)
 	}
-	if got[1].desc != "subscription" || got[1].role.note != "until "+end.Local().Format(timeLayout) {
-		t.Errorf("timed role desc = %q, note = %q", got[1].desc, got[1].role.note)
+	if got[3].desc != "sub one" || got[3].role.note != "until "+end.Local().Format(timeLayout) {
+		t.Errorf("timed role desc = %q, note = %q", got[3].desc, got[3].role.note)
 	}
 }
 
@@ -111,6 +115,7 @@ func TestScopeLabel(t *testing.T) {
 		"/subscriptions/s1":                   "subscription",
 		"/subscriptions/s1/resourceGroups/rg": "rg",
 		"/subscriptions/s1/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/kv/secrets/elk": "elk · kv · rg",
+		"/providers/Microsoft.Management/managementGroups/mg":                                    "mg",
 		"": "",
 	}
 	for scope, want := range cases {
@@ -166,9 +171,14 @@ func TestRoleIcon(t *testing.T) {
 	}
 }
 
+func rolesArrived(m model, items []item, keep bool) model {
+	next, _ := m.Update(pimRolesMsg{items: items, keep: keep})
+	return next.(model)
+}
+
 func testPanel() *pimPanel {
 	m := model{st: newStyles(themes[defaultTheme]), counts: map[string]string{}, revealed: map[string]string{}, width: 80, height: 24}
-	p := &pimPanel{sub: item{title: "sub", subscription: "s1"}, marked: map[string]bool{}, list: m.newList(nil, "")}
+	p := &pimPanel{marked: map[string]bool{}, list: m.newList(nil, "")}
 	p.roles = []item{
 		{kind: kindRole, title: "Contributor", id: "/def/contrib", role: roleRef{eligibility: "e1", state: roleEligible}},
 		{kind: kindRole, title: "Owner", id: "/def/owner", role: roleRef{state: roleActive}},
@@ -183,14 +193,13 @@ func TestPimPanelKeys(t *testing.T) {
 	m.top().list.Select(1)
 	m = press(m, 'p')
 	p := m.homePim()
-	if p == nil || !p.focus || p.sub.subscription != "s1" {
-		t.Fatalf("p on a subscription did not open a focused panel: %+v", p)
+	if p == nil || !p.focus {
+		t.Fatalf("p did not open a focused panel: %+v", p)
 	}
 	if main, panel := m.homeWidths(); main+pimGutter+panel != m.width || panel == 0 {
 		t.Errorf("widths = %d + %d, want them to fill %d", main, panel, m.width)
 	}
-	next, _ := m.Update(pimRolesMsg{sub: "s1", items: testPanel().roles})
-	m = next.(model)
+	m = rolesArrived(m, testPanel().roles, false)
 	if p = m.homePim(); p.loading || len(p.list.Items()) != 3 {
 		t.Fatalf("roles not loaded: loading=%v items=%d", p.loading, len(p.list.Items()))
 	}
@@ -213,7 +222,7 @@ func TestPimPanelKeys(t *testing.T) {
 	}
 	m = press(m, tea.KeyEnter)
 	for _, r := range "ticket 42" {
-		next, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		next, _ := m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
 		m = next.(model)
 	}
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -221,13 +230,12 @@ func TestPimPanelKeys(t *testing.T) {
 	if cmd == nil || m.homePim().roles[0].role.state != roleProvisioning || len(m.homePim().marked) != 0 {
 		t.Fatalf("activation did not start: state=%v marked=%v", m.homePim().roles[0].role.state, m.homePim().marked)
 	}
-	next, _ = m.Update(pimActivatedMsg{sub: "s1", ids: []string{"/def/contrib"}, states: []roleState{rolePending}, notes: []string{"waiting for approval"}})
+	next, _ = m.Update(pimActivatedMsg{ids: []string{"/def/contrib"}, states: []roleState{rolePending}, notes: []string{"waiting for approval"}})
 	m = next.(model)
 	if r := m.homePim().roles[0]; r.role.state != rolePending || r.role.note != "waiting for approval" {
 		t.Errorf("activation result not applied: %+v", r)
 	}
-	next, _ = m.Update(pimRolesMsg{sub: "s1", items: testPanel().roles, keep: true})
-	m = next.(model)
+	m = rolesArrived(m, testPanel().roles, true)
 	if r := m.homePim().roles[0]; r.role.state != rolePending {
 		t.Errorf("reload after activation lost the pending state: %+v", r)
 	}
@@ -250,8 +258,7 @@ func TestPimPanelShowsSpinnerWhileLoading(t *testing.T) {
 	if !strings.Contains(m.View().Content, m.spinner.View()) {
 		t.Fatal("spinner not shown in the panel")
 	}
-	next, _ := m.Update(pimRolesMsg{sub: "s1", items: testPanel().roles})
-	m = next.(model)
+	m = rolesArrived(m, testPanel().roles, false)
 	if m.busy() || strings.Contains(ansi.Strip(m.View().Content), "loading PIM roles") {
 		t.Fatal("loading state kept after the roles arrived")
 	}
@@ -368,18 +375,24 @@ func TestPimSearchMatchesNameAndScope(t *testing.T) {
 	m := homeModel()
 	m.top().list.Select(1)
 	m = press(m, 'p')
+	subs := map[string]string{"s1": "alpha", "s2": "beta"}
 	rg := "/subscriptions/s1/resourceGroups/aictx-rg"
-	next, _ := m.Update(pimRolesMsg{sub: "s1", items: []item{
-		{kind: kindRole, title: "Reader", id: "a", role: roleRef{scope: "/subscriptions/s1"}},
-		{kind: kindRole, title: "Reader", id: "b", role: roleRef{scope: rg}},
-		{kind: kindRole, title: "Key Vault Secrets User", id: "c", role: roleRef{scope: rg + "/providers/Microsoft.KeyVault/vaults/kv"}},
-	}})
-	m = next.(model)
+	role := func(id, title, scope string) item {
+		return item{kind: kindRole, title: title, id: id, desc: roleLabel(scope, subs), role: roleRef{scope: scope}}
+	}
+	m = rolesArrived(m, []item{
+		role("a", "Reader", "/subscriptions/s1"),
+		role("b", "Reader", rg),
+		role("c", "Key Vault Secrets User", rg+"/providers/Microsoft.KeyVault/vaults/kv"),
+		role("d", "Reader", "/subscriptions/s2"),
+	}, false)
 	for _, c := range []struct {
 		term string
 		want []string
 	}{
-		{"reader", []string{"a", "b"}},
+		{"reader", []string{"a", "b", "d"}},
+		{"beta", []string{"d"}},
+		{"alpha reader", []string{"a", "b"}},
 		{"aictx", []string{"b", "c"}},
 		{"reader aictx", []string{"b"}},
 	} {

@@ -153,7 +153,7 @@ func (i item) Title() string       { return i.icon + "  " + i.title }
 func (i item) Description() string { return i.desc }
 func (i item) FilterValue() string {
 	if i.kind == kindRole {
-		return i.title + " " + scopeLabel(i.role.scope)
+		return i.title + " " + i.desc
 	}
 	return i.title
 }

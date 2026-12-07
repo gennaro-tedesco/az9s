@@ -14,30 +14,28 @@ import (
 const pimGutter = 4
 
 type pimPanel struct {
-	sub     item
 	list    list.Model
 	roles   []item
 	marked  map[string]bool
 	focus   bool
 	loading bool
+	pending int
 }
 
 type pimRolesMsg struct {
-	sub   string
 	items []item
 	keep  bool
 	err   error
 }
 
 type pimActivatedMsg struct {
-	sub    string
 	ids    []string
 	states []roleState
 	notes  []string
 }
 
 func (p *pimPanel) render() {
-	p.list.Title = "PIM roles · " + p.sub.title
+	p.list.Title = "PIM roles"
 	items := make([]item, len(p.roles))
 	for i, it := range p.roles {
 		it.icon = roleIcon(it.role.state, p.marked[it.id])
@@ -46,6 +44,11 @@ func (p *pimPanel) render() {
 	current := selectedKey(p.list)
 	setItemsNow(&p.list, rows(items))
 	selectKey(&p.list, current)
+}
+
+func (p *pimPanel) begin() {
+	p.pending++
+	p.loading = true
 }
 
 func (m model) homePim() *pimPanel {
@@ -104,8 +107,9 @@ func (m model) focusLine(main, panel int, right bool) string {
 	return segment(main, !right) + strings.Repeat(" ", pimGutter) + segment(panel, right)
 }
 
-func (m model) openPim(sub item) (model, tea.Cmd) {
-	p := &pimPanel{sub: sub, marked: map[string]bool{}, focus: true, loading: true}
+func (m model) openPim() (model, tea.Cmd) {
+	p := &pimPanel{marked: map[string]bool{}, focus: true}
+	p.begin()
 	p.list = m.newList(nil, "")
 	p.list.SetStatusBarItemName("role", "roles")
 	m.stack[0].pim = p
@@ -114,7 +118,7 @@ func (m model) openPim(sub item) (model, tea.Cmd) {
 	m.refreshHome()
 	p.render()
 	m.err, m.info = nil, ""
-	return m, m.loadPim(sub.subscription, false)
+	return m, m.loadPim(false)
 }
 
 func (m model) closePim() model {
@@ -134,37 +138,43 @@ func (m model) refreshHome() {
 	selectKey(l, current)
 }
 
-func (m model) loadPim(sub string, keep bool) tea.Cmd {
+func (m model) loadPim(keep bool) tea.Cmd {
 	az := m.az
+	subs := make(map[string]string, len(m.subNames))
+	for id, name := range m.subNames {
+		subs[strings.ToLower(id)] = name
+	}
 	return background(func(ctx context.Context) tea.Msg {
-		items, err := az.pimRoles(ctx, sub)
-		return pimRolesMsg{sub: sub, items: items, keep: keep, err: err}
+		items, err := az.pimRoles(ctx, subs)
+		return pimRolesMsg{items: items, keep: keep, err: err}
 	})
 }
 
 func (m model) onPimRoles(msg pimRolesMsg) (model, tea.Cmd) {
 	p := m.homePim()
-	if p == nil || p.sub.subscription != msg.sub {
+	if p == nil {
 		return m, nil
 	}
-	p.loading = false
+	p.pending = max(0, p.pending-1)
+	p.loading = p.pending > 0
 	if msg.err != nil {
 		m.err = msg.err
 		p.render()
 		return m, nil
 	}
+	items := msg.items
 	if msg.keep {
 		prev := map[string]item{}
 		for _, it := range p.roles {
 			prev[it.id] = it
 		}
-		for i, it := range msg.items {
+		for i, it := range items {
 			if old, ok := prev[it.id]; ok && it.role.state == roleEligible && old.role.state != roleEligible {
-				msg.items[i].role.state, msg.items[i].role.note = old.role.state, old.role.note
+				items[i].role.state, items[i].role.note = old.role.state, old.role.note
 			}
 		}
 	}
-	p.roles = msg.items
+	p.roles = items
 	for id := range p.marked {
 		if !p.isSelectable(id) {
 			delete(p.marked, id)
@@ -272,9 +282,9 @@ func (m model) pimKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd, bool) {
 		return next, cmd, true
 	case "r":
 		if !p.loading {
-			p.loading = true
+			p.begin()
 			p.render()
-			return m, m.loadPim(p.sub.subscription, false), true
+			return m, m.loadPim(false), true
 		}
 		return m, nil, true
 	}
@@ -318,19 +328,18 @@ func (m model) askJustification(p *pimPanel) (model, tea.Cmd) {
 		cmd := m.flash("no eligible role selected")
 		return m, cmd
 	}
-	sub := p.sub.subscription
 	ids := make([]string, len(targets))
 	for i, it := range targets {
 		ids[i] = it.id
 	}
 	return m.openPrompt("justification: ", func(m model, text string) (model, tea.Cmd) {
-		return m.activatePim(sub, ids, strings.TrimSpace(text))
+		return m.activatePim(ids, strings.TrimSpace(text))
 	})
 }
 
-func (m model) activatePim(sub string, ids []string, justification string) (model, tea.Cmd) {
+func (m model) activatePim(ids []string, justification string) (model, tea.Cmd) {
 	p := m.homePim()
-	if p == nil || p.sub.subscription != sub {
+	if p == nil {
 		return m, nil
 	}
 	if justification == "" {
@@ -352,7 +361,7 @@ func (m model) activatePim(sub string, ids []string, justification string) (mode
 	p.render()
 	az := m.az
 	return m, background(func(ctx context.Context) tea.Msg {
-		msg := pimActivatedMsg{sub: sub, ids: make([]string, len(targets)), states: make([]roleState, len(targets)), notes: make([]string, len(targets))}
+		msg := pimActivatedMsg{ids: make([]string, len(targets)), states: make([]roleState, len(targets)), notes: make([]string, len(targets))}
 		var wg sync.WaitGroup
 		for i, it := range targets {
 			msg.ids[i] = it.id
@@ -368,7 +377,7 @@ func (m model) activatePim(sub string, ids []string, justification string) (mode
 
 func (m model) onPimActivated(msg pimActivatedMsg) (model, tea.Cmd) {
 	p := m.homePim()
-	if p == nil || p.sub.subscription != msg.sub {
+	if p == nil {
 		return m, nil
 	}
 	for i, id := range msg.ids {
@@ -378,7 +387,7 @@ func (m model) onPimActivated(msg pimActivatedMsg) (model, tea.Cmd) {
 			}
 		}
 	}
-	p.loading = true
+	p.begin()
 	p.render()
-	return m, m.loadPim(msg.sub, true)
+	return m, m.loadPim(true)
 }

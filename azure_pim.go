@@ -98,8 +98,8 @@ func tokenOID(token string) (string, error) {
 	return claims.OID, nil
 }
 
-func (az *azure) pimRoles(ctx context.Context, sub string) ([]item, error) {
-	scope := "/subscriptions/" + sub
+func (az *azure) pimRoles(ctx context.Context, subs map[string]string) ([]item, error) {
+	const at = ""
 	eligible, err := armauthorization.NewRoleEligibilityScheduleInstancesClient(az.cred, armOptions())
 	if err != nil {
 		return nil, err
@@ -108,29 +108,32 @@ func (az *azure) pimRoles(ctx context.Context, sub string) ([]item, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pages []pageFunc
-	for _, at := range []string{"", scope} {
-		pages = append(pages,
-			pagesOf(eligible.NewListForScopePager(at, &armauthorization.RoleEligibilityScheduleInstancesClientListForScopeOptions{Filter: to.Ptr(pimAsTarget)}),
-				func(page armauthorization.RoleEligibilityScheduleInstancesClientListForScopeResponse) []item {
-					return eligibleRoles(scope, page.Value)
-				}),
-			pagesOf(active.NewListForScopePager(at, &armauthorization.RoleAssignmentScheduleInstancesClientListForScopeOptions{Filter: to.Ptr(pimAsTarget)}),
-				func(page armauthorization.RoleAssignmentScheduleInstancesClientListForScopeResponse) []item {
-					return activeRoles(scope, page.Value)
-				}),
-		)
-	}
-	items, err := collect(ctx, parallel(pages...))
+	items, err := collect(ctx, parallel(
+		pagesOf(eligible.NewListForScopePager(at, &armauthorization.RoleEligibilityScheduleInstancesClientListForScopeOptions{Filter: to.Ptr(pimAsTarget)}),
+			func(page armauthorization.RoleEligibilityScheduleInstancesClientListForScopeResponse) []item {
+				return eligibleRoles(subs, page.Value)
+			}),
+		pagesOf(active.NewListForScopePager(at, &armauthorization.RoleAssignmentScheduleInstancesClientListForScopeOptions{Filter: to.Ptr(pimAsTarget)}),
+			func(page armauthorization.RoleAssignmentScheduleInstancesClientListForScopeResponse) []item {
+				return activeRoles(subs, page.Value)
+			}),
+	))
 	if err != nil {
 		return nil, err
 	}
 	return mergeRoles(items), nil
 }
 
-func inScope(scope, sub string) bool {
-	scope, sub = strings.ToLower(scope), strings.ToLower(sub)
-	return scope == sub || strings.HasPrefix(scope, sub+"/")
+func roleLabel(scope string, subs map[string]string) string {
+	id, err := arm.ParseResourceID(scope)
+	if err != nil || id.SubscriptionID == "" {
+		return scopeLabel(scope)
+	}
+	sub := cmp.Or(subs[strings.ToLower(id.SubscriptionID)], id.SubscriptionID)
+	if label := scopeLabel(scope); label != "subscription" {
+		return label + " · " + sub
+	}
+	return sub
 }
 
 func scopeLabel(scope string) string {
@@ -140,7 +143,9 @@ func scopeLabel(scope string) string {
 	}
 	var names []string
 	for ; id != nil && id.ResourceType.String() != arm.SubscriptionResourceType.String(); id = id.Parent {
-		names = append(names, id.Name)
+		if id.Name != "" {
+			names = append(names, id.Name)
+		}
 	}
 	if len(names) == 0 {
 		return "subscription"
@@ -155,17 +160,17 @@ func roleName(p *armauthorization.ExpandedProperties) string {
 	return deref(p.RoleDefinition.DisplayName)
 }
 
-func eligibleRoles(scope string, values []*armauthorization.RoleEligibilityScheduleInstance) []item {
+func eligibleRoles(subs map[string]string, values []*armauthorization.RoleEligibilityScheduleInstance) []item {
 	var items []item
 	for _, v := range values {
-		if v == nil || v.Properties == nil || !inScope(deref(v.Properties.Scope), scope) {
+		if v == nil || v.Properties == nil {
 			continue
 		}
 		p := v.Properties
 		items = append(items, item{
 			kind:  kindRole,
 			title: roleName(p.ExpandedProperties),
-			desc:  scopeLabel(deref(p.Scope)),
+			desc:  roleLabel(deref(p.Scope), subs),
 			id:    strings.ToLower(deref(p.Scope) + "|" + deref(p.RoleDefinitionID)),
 			role:  roleRef{definition: deref(p.RoleDefinitionID), eligibility: path.Base(deref(p.RoleEligibilityScheduleID)), scope: deref(p.Scope), state: roleEligible},
 		})
@@ -173,10 +178,10 @@ func eligibleRoles(scope string, values []*armauthorization.RoleEligibilitySched
 	return items
 }
 
-func activeRoles(scope string, values []*armauthorization.RoleAssignmentScheduleInstance) []item {
+func activeRoles(subs map[string]string, values []*armauthorization.RoleAssignmentScheduleInstance) []item {
 	var items []item
 	for _, v := range values {
-		if v == nil || v.Properties == nil || !inScope(deref(v.Properties.Scope), scope) {
+		if v == nil || v.Properties == nil {
 			continue
 		}
 		p := v.Properties
@@ -187,7 +192,7 @@ func activeRoles(scope string, values []*armauthorization.RoleAssignmentSchedule
 		items = append(items, item{
 			kind:  kindRole,
 			title: roleName(p.ExpandedProperties),
-			desc:  scopeLabel(deref(p.Scope)),
+			desc:  roleLabel(deref(p.Scope), subs),
 			id:    strings.ToLower(deref(p.Scope) + "|" + deref(p.RoleDefinitionID)),
 			role:  roleRef{definition: deref(p.RoleDefinitionID), scope: deref(p.Scope), state: roleActive, note: note},
 		})
