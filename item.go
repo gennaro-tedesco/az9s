@@ -33,6 +33,8 @@ const (
 	kindTagChoice
 	kindResourceGroup
 	kindRole
+	kindKey
+	kindCertificate
 )
 
 var resourceKinds = map[string]kind{
@@ -58,6 +60,8 @@ const (
 	iconDefault      = ""
 	iconAll          = ""
 	iconSecret       = ""
+	iconKey          = ""
+	iconCertificate  = ""
 	iconQueue        = ""
 	iconTopic        = ""
 	iconSBSub        = ""

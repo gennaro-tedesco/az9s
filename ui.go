@@ -235,6 +235,13 @@ func showText(res item, crumb string, fetch func(context.Context) (header, conte
 
 func (m model) secret(it item, action string) job {
 	return func(ctx context.Context) tea.Msg {
+		if it.kind == kindKey {
+			details, uri, err := m.az.keyInfo(ctx, it.id, it.title)
+			if action == "copy" {
+				details = uri
+			}
+			return secretMsg{res: it, value: details, action: action, err: err}
+		}
 		value, err := m.az.secretValue(ctx, it.vault, it.title)
 		return secretMsg{res: it, value: value, action: action, err: err}
 	}
@@ -308,7 +315,18 @@ func (m model) open(it item) job {
 	case kindResource:
 		return m.details(it)
 	case kindKeyVault:
-		return openFeed(it.title+" · secrets", it.title, false, true, func() pageFunc { return m.az.secretPages(it.title, it.id) })
+		return openFeed(it.title+" · secrets, keys and certificates", it.title, false, true, func() pageFunc {
+			return parallel(m.az.secretPages(it.title, it.id), skipForbidden(m.az.keyPages(it.title, it.id)), skipForbidden(m.az.certificatePages(it.title, it.id)))
+		})
+	case kindKey:
+		return showText(it, it.title, func(ctx context.Context) (string, string, error) {
+			details, _, err := m.az.keyInfo(ctx, it.id, it.title)
+			return "key", details, err
+		})
+	case kindCertificate:
+		return showText(it, it.title, func(context.Context) (string, string, error) {
+			return "certificate", strings.ReplaceAll(it.desc, " · ", "\n"), nil
+		})
 	case kindSecret:
 		return showText(it, it.title, func(ctx context.Context) (string, string, error) {
 			value, err := m.az.secretValue(ctx, it.vault, it.title)
@@ -694,7 +712,7 @@ func (m model) copySelected() (model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	if _, revealed := m.revealed[it.key()]; it.kind == kindSecret && !revealed {
+	if _, revealed := m.revealed[it.key()]; it.kind == kindKey || (it.kind == kindSecret && !revealed) {
 		return m.run(m.secret(it, "copy"))
 	}
 	if text, label := m.copyTarget(it); text != "" {

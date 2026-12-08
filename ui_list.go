@@ -38,7 +38,7 @@ func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 		switch it.kind {
 		case kindContainer, kindFolder:
 			right = d.counts[it.blob.key()]
-		case kindSecret, kindSetting:
+		case kindSecret, kindSetting, kindKey:
 			right = maskedValue
 			if v, ok := d.revealed[it.key()]; ok {
 				right = ansi.Truncate(strings.Join(strings.Fields(v), " "), m.Width()/2, "…")
@@ -66,6 +66,7 @@ func (m model) newList(items []list.Item, title string) list.Model {
 	l.SetDelegate(delegate{DefaultDelegate: d, muted: m.st.muted, counts: m.counts, revealed: m.revealed})
 	l.Title = title
 	l.Filter = fuzzyFilter
+	l.DisableQuitKeybindings()
 	l.KeyMap.CursorUp.SetEnabled(false)
 	l.KeyMap.CursorDown.SetEnabled(false)
 	l.KeyMap.PrevPage.SetKeys("left", "pgup")
@@ -154,7 +155,7 @@ func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 	it, selected := top.list.SelectedItem().(item)
 	switch msg.String() {
 	case "v":
-		if selected && !m.loading && (it.kind == kindSecret || it.kind == kindSetting) {
+		if selected && !m.loading && (it.kind == kindSecret || it.kind == kindSetting || it.kind == kindKey) {
 			return m.reveal(it)
 		}
 	case "p":

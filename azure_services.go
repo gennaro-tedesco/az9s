@@ -8,11 +8,14 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/appservice/armappservice/v4"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/eventhub/armeventhub"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/servicebus/armservicebus"
+	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azcertificates"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 )
 
@@ -22,23 +25,142 @@ func (az *azure) vaultClient(vault string) (*azsecrets.Client, error) {
 	})
 }
 
-func secretDesc(a *azsecrets.SecretAttributes, contentType string) string {
+func (az *azure) certClient(vault string) (*azcertificates.Client, error) {
+	return cached(&az.mu, az.certs, vault, func() (*azcertificates.Client, error) {
+		return azcertificates.NewClient("https://"+vault+".vault.azure.net/", az.cred, &azcertificates.ClientOptions{ClientOptions: clientOptions()})
+	})
+}
+
+func vaultDesc(enabled *bool, updated, expires *time.Time, extra string) string {
 	var parts []string
-	if a != nil {
-		if !deref(a.Enabled) {
-			parts = append(parts, "disabled")
-		}
-		if a.Updated != nil {
-			parts = append(parts, "updated "+a.Updated.Format(timeLayout))
-		}
-		if a.Expires != nil {
-			parts = append(parts, "expires "+a.Expires.Format(timeLayout))
-		}
+	if !deref(enabled) {
+		parts = append(parts, "disabled")
 	}
-	if contentType != "" {
-		parts = append(parts, contentType)
+	if updated != nil {
+		parts = append(parts, "updated "+updated.Format(timeLayout))
+	}
+	if expires != nil {
+		parts = append(parts, "expires "+expires.Format(timeLayout))
+	}
+	if extra != "" {
+		parts = append(parts, extra)
 	}
 	return strings.Join(parts, " · ")
+}
+
+func secretDesc(a *azsecrets.SecretAttributes, contentType string) string {
+	if a == nil {
+		return contentType
+	}
+	return vaultDesc(a.Enabled, a.Updated, a.Expires, contentType)
+}
+
+func unixTime(sec *int64) *time.Time {
+	if sec == nil {
+		return nil
+	}
+	t := time.Unix(*sec, 0)
+	return &t
+}
+
+func (az *azure) keysClient(vaultID string) (*armkeyvault.KeysClient, *arm.ResourceID, error) {
+	id, err := arm.ParseResourceID(vaultID)
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := armkeyvault.NewKeysClient(id.SubscriptionID, az.cred, armOptions())
+	return client, id, err
+}
+
+func (az *azure) keyInfo(ctx context.Context, vaultID, name string) (details, uri string, err error) {
+	client, id, err := az.keysClient(vaultID)
+	if err != nil {
+		return "", "", err
+	}
+	resp, err := client.Get(ctx, id.ResourceGroupName, id.Name, name, nil)
+	if err != nil {
+		return "", "", err
+	}
+	p := resp.Properties
+	if p == nil {
+		return "", "", nil
+	}
+	var lines []string
+	if p.Kty != nil {
+		lines = append(lines, "type: "+string(*p.Kty))
+	}
+	if p.KeySize != nil {
+		lines = append(lines, fmt.Sprintf("size: %d", *p.KeySize))
+	}
+	if p.CurveName != nil {
+		lines = append(lines, "curve: "+string(*p.CurveName))
+	}
+	var ops []string
+	for _, op := range p.KeyOps {
+		ops = append(ops, string(*op))
+	}
+	if len(ops) > 0 {
+		lines = append(lines, "operations: "+strings.Join(ops, ", "))
+	}
+	if a := p.Attributes; a != nil {
+		lines = append(lines, "enabled: "+fmt.Sprint(deref(a.Enabled)))
+		if t := unixTime(a.Created); t != nil {
+			lines = append(lines, "created: "+t.Format(timeLayout))
+		}
+		if t := unixTime(a.Updated); t != nil {
+			lines = append(lines, "updated: "+t.Format(timeLayout))
+		}
+		if t := unixTime(a.Expires); t != nil {
+			lines = append(lines, "expires: "+t.Format(timeLayout))
+		}
+	}
+	uri = deref(p.KeyURI)
+	if uri != "" {
+		lines = append(lines, "uri: "+uri)
+	}
+	return strings.Join(lines, "\n"), uri, nil
+}
+
+func (az *azure) keyPages(vault, vaultID string) pageFunc {
+	client, id, err := az.keysClient(vaultID)
+	if err != nil {
+		return failed(err)
+	}
+	return pagesOf(client.NewListPager(id.ResourceGroupName, id.Name, nil), func(page armkeyvault.KeysClientListResponse) []item {
+		var items []item
+		for _, k := range page.Value {
+			if k.Name == nil {
+				continue
+			}
+			desc := ""
+			if p := k.Properties; p != nil && p.Attributes != nil {
+				desc = vaultDesc(p.Attributes.Enabled, unixTime(p.Attributes.Updated), unixTime(p.Attributes.Expires), "")
+			}
+			items = append(items, item{kind: kindKey, icon: iconKey, title: *k.Name, desc: desc, id: vaultID, vault: vault})
+		}
+		return items
+	})
+}
+
+func (az *azure) certificatePages(vault, vaultID string) pageFunc {
+	client, err := az.certClient(vault)
+	if err != nil {
+		return failed(err)
+	}
+	return pagesOf(client.NewListCertificatePropertiesPager(nil), func(page azcertificates.ListCertificatePropertiesResponse) []item {
+		var items []item
+		for _, c := range page.Value {
+			if c.ID == nil {
+				continue
+			}
+			desc := ""
+			if a := c.Attributes; a != nil {
+				desc = vaultDesc(a.Enabled, a.Updated, a.Expires, "")
+			}
+			items = append(items, item{kind: kindCertificate, icon: iconCertificate, title: c.ID.Name(), desc: desc, id: vaultID, vault: vault})
+		}
+		return items
+	})
 }
 
 func (az *azure) secretPages(vault, vaultID string) pageFunc {
