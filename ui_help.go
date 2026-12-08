@@ -80,10 +80,10 @@ var helpKeys = []helpGroup{
 		{"d", "download a blob, folder or container · esc stops"},
 		{"y", "copy the blob URL"},
 	}},
-	{"Secrets and app settings", []helpEntry{
-		{"enter", "show the value"},
-		{"v", "reveal / hide the value in the list"},
-		{"y", "copy the value"},
+	{"Secrets, keys and app settings", []helpEntry{
+		{"enter", "show the value (key: its details)"},
+		{"v", "reveal / hide the value (key: its details) in the list"},
+		{"y", "copy the value (key: its URI)"},
 	}},
 	{"Charts", []helpEntry{
 		{"tab", "switch between the entity and time-range panels"},
@@ -133,7 +133,7 @@ const helpAbout = "# az9s\n\n" +
 	"Type commands such as `:kv` open the **All resources** list of the current subscription, or the one across every subscription when run from the subscription list.\n\n" +
 	"## Services\n\n" +
 	"- **Storage accounts**: browse containers, folders and blobs.\n" +
-	"- **Key Vaults**: list secrets, masked.\n" +
+	"- **Key Vaults**: list secrets (masked), keys and certificates.\n" +
 	"- **Web apps**: list deployment slots; open a slot to see its app settings.\n" +
 	"- **Service Bus and Event Hubs**: list queues, topics, topic subscriptions and event hubs; open one to see its message chart.\n" +
 	"- **Any other resource**: `enter` shows its full JSON.\n\n" +

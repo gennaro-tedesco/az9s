@@ -387,3 +387,13 @@ func TestSpinnerTicksOnlyWhileBusy(t *testing.T) {
 		t.Fatalf("busy tick: spinning=%v cmd=%v, want next tick scheduled", m.spinning, cmd != nil)
 	}
 }
+
+func TestEscOnHomeDoesNotQuit(t *testing.T) {
+	m := homeModel()
+	_, cmd := m.onKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cmd != nil {
+		if _, quit := cmd().(tea.QuitMsg); quit {
+			t.Fatal("esc on the home screen quit the app")
+		}
+	}
+}

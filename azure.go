@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os/exec"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resourcegraph/armresourcegraph"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions"
+	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azcertificates"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"golang.org/x/sync/errgroup"
@@ -38,6 +40,7 @@ type azure struct {
 	mu      sync.Mutex
 	clients map[string]*azblob.Client
 	vaults  map[string]*azsecrets.Client
+	certs   map[string]*azcertificates.Client
 }
 
 func newAzure(cred azcore.TokenCredential) *azure {
@@ -45,6 +48,7 @@ func newAzure(cred azcore.TokenCredential) *azure {
 		cred:    &cachedCredential{cred: cred, tokens: map[string]*cachedToken{}},
 		clients: map[string]*azblob.Client{},
 		vaults:  map[string]*azsecrets.Client{},
+		certs:   map[string]*azcertificates.Client{},
 	}
 }
 
@@ -147,6 +151,17 @@ type pageFunc func(context.Context) ([]item, bool, error)
 
 func failed(err error) pageFunc {
 	return func(context.Context) ([]item, bool, error) { return nil, false, err }
+}
+
+func skipForbidden(f pageFunc) pageFunc {
+	return func(ctx context.Context) ([]item, bool, error) {
+		items, more, err := f(ctx)
+		var respErr *azcore.ResponseError
+		if errors.As(err, &respErr) && respErr.StatusCode == http.StatusForbidden {
+			return nil, false, nil
+		}
+		return items, more, err
+	}
 }
 
 func fixed(items ...item) pageFunc {
