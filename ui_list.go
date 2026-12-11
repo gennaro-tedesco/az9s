@@ -268,6 +268,10 @@ func (m model) enter(it item, ok bool) (model, tea.Cmd) {
 			m.pending = &it
 			m.loading = true
 			m.err = nil
+			if !m.resourcesLoading {
+				m.resourcesLoading = true
+				return m, m.loadAll(true)
+			}
 			return m, nil
 		}
 	}

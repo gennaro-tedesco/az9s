@@ -112,6 +112,21 @@ func rowTitles(m model) []string {
 	return out
 }
 
+func TestEnterAfterFailedResourcesReloads(t *testing.T) {
+	m := homeModel()
+	m.resources = nil
+	m.top().list.Select(1)
+	it := m.top().list.SelectedItem().(item)
+	next, cmd := m.enter(it, true)
+	if next.pending == nil || !next.resourcesLoading || cmd == nil {
+		t.Fatalf("pending %v, resourcesLoading %v, cmd nil %v: enter must reload resources", next.pending != nil, next.resourcesLoading, cmd == nil)
+	}
+	next, _ = next.onResources(resourcesMsg{resources: map[string][]item{"s1": testResources()}, refresh: true})
+	if next.pending != nil || !next.loading {
+		t.Fatalf("pending %v, loading %v: the subscription must open after the reload", next.pending != nil, next.loading)
+	}
+}
+
 func TestGroupItems(t *testing.T) {
 	items := groupItems("s1", testResources())
 	if got, want := titles(items), []string{"All resources", "rg-pay", "rg-shared"}; !slices.Equal(got, want) {
