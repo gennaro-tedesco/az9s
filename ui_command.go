@@ -119,7 +119,7 @@ func (m model) runCommand(input string) (model, tea.Cmd) {
 	if m.resourcesLevel() >= 0 && m.group == "" && name != "all" {
 		tag = m.tagFilter
 	}
-	if len(m.stack) == 1 || m.subscription == allSubscriptions {
+	if len(m.stack) == 1 || m.subscription == allSubscriptions || m.stack[1].view != viewGroups {
 		m.stack = m.stack[:1]
 		m.subscription, m.subscriptionName = allSubscriptions, "All resources"
 	} else {

@@ -260,7 +260,7 @@ func (az *azure) allResources(ctx context.Context) (map[string][]item, error) {
 		return nil, err
 	}
 	req := armresourcegraph.QueryRequest{
-		Query:   to.Ptr("Resources | order by id asc | project id, name, type, resourceGroup, location, subscriptionId, tags"),
+		Query:   to.Ptr("Resources | union (ResourceContainers | where type =~ '" + resourceGroupType + "') | order by id asc | project id, name, type, resourceGroup, location, subscriptionId, tags"),
 		Options: &armresourcegraph.QueryRequestOptions{ResultFormat: to.Ptr(armresourcegraph.ResultFormatObjectArray)},
 	}
 	bySubscription := map[string][]item{}

@@ -73,7 +73,7 @@ func (m model) subscriptionItems() []list.Item {
 	if m.resources == nil {
 		return rows(append([]item{all}, m.subs...))
 	}
-	all.desc = fmt.Sprintf("%d resources across %d subscriptions", len(m.allItems), len(m.subs))
+	all.desc = fmt.Sprintf("%d resources across %d subscriptions", countResources(m.allItems), len(m.subs))
 	items := []item{all}
 	for _, s := range m.subs {
 		if m.homePim() == nil {
@@ -199,6 +199,16 @@ func filterResources(src []item, typ, tag string) []item {
 	return items
 }
 
+func countResources(items []item) int {
+	n := 0
+	for _, it := range items {
+		if it.kind != kindResourceGroup {
+			n++
+		}
+	}
+	return n
+}
+
 func groupItems(sub string, resources []item) []item {
 	counts := map[string]int{}
 	names := map[string]string{}
@@ -207,10 +217,12 @@ func groupItems(sub string, resources []item) []item {
 		if _, ok := names[k]; !ok {
 			names[k] = it.group
 		}
-		counts[k]++
+		if it.kind != kindResourceGroup {
+			counts[k]++
+		}
 	}
 	keys := slices.Sorted(maps.Keys(names))
-	items := []item{{kind: kindAllResources, icon: iconAll, title: "All resources", desc: fmt.Sprintf("%d resources across %d resource groups", len(resources), len(keys)), subscription: sub}}
+	items := []item{{kind: kindAllResources, icon: iconAll, title: "All resources", desc: fmt.Sprintf("%d resources across %d resource groups", countResources(resources), len(keys)), subscription: sub}}
 	for _, k := range keys {
 		items = append(items, item{
 			kind:         kindResourceGroup,
@@ -232,7 +244,7 @@ func (m model) scoped() []item {
 	}
 	var items []item
 	for _, it := range src {
-		if strings.EqualFold(it.group, m.group) {
+		if strings.EqualFold(it.group, m.group) && it.kind != kindResourceGroup {
 			items = append(items, it)
 		}
 	}
