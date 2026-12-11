@@ -37,7 +37,10 @@ const (
 	kindCertificate
 )
 
+const resourceGroupType = "microsoft.resources/subscriptions/resourcegroups"
+
 var resourceKinds = map[string]kind{
+	resourceGroupType:                   kindResourceGroup,
 	"microsoft.storage/storageaccounts": kindStorageAccount,
 	"microsoft.keyvault/vaults":         kindKeyVault,
 	"microsoft.servicebus/namespaces":   kindServiceBus,
@@ -76,6 +79,7 @@ const (
 )
 
 var typeIcons = map[string]string{
+	resourceGroupType:                                  iconGroup,
 	"microsoft.storage/storageaccounts":                "",
 	"microsoft.keyvault/vaults":                        "",
 	"microsoft.containerservice/managedclusters":       "",

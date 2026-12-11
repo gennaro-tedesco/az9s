@@ -260,7 +260,8 @@ func (m model) enter(it item, ok bool) (model, tea.Cmd) {
 			m.subscription, m.subscriptionName = it.subscription, it.title
 		}
 	case kindResourceGroup:
-		m.group, m.typeFilter, m.tagFilter = it.group, "", ""
+		m.top().scope = &scope{m.subscription, m.subscriptionName, m.group, m.typeFilter, m.tagFilter}
+		m.subscription, m.subscriptionName, m.group, m.typeFilter, m.tagFilter = it.subscription, m.subNames[it.subscription], it.group, "", ""
 	}
 	if it.kind == kindSubscription || it.kind == kindAllResources {
 		if m.resources == nil {

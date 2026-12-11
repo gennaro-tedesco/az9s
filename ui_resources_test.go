@@ -153,6 +153,43 @@ func TestNavigateSubscriptionGroupsAndResources(t *testing.T) {
 	}
 }
 
+func TestGlobalResourcesIncludeGroups(t *testing.T) {
+	m := homeModel()
+	m.resources["s1"] = append(m.resources["s1"],
+		item{kind: kindResourceGroup, id: "/subscriptions/s1/resourceGroups/rg-pay", title: "rg-pay", typ: resourceGroupType, group: "rg-pay", subscription: "s1"},
+		item{kind: kindResourceGroup, id: "/subscriptions/s1/resourceGroups/rg-empty", title: "rg-empty", typ: resourceGroupType, group: "rg-empty", subscription: "s1"},
+	)
+	m.indexResources()
+	m.stack[0].list.SetItems(m.homeItems())
+	if got := m.subscriptionItems()[0].(item).desc; got != "4 resources across 1 subscriptions" {
+		t.Fatalf("home all row %q", got)
+	}
+	groups := groupItems("s1", m.resources["s1"])
+	if got, want := titles(groups), []string{"All resources", "rg-empty", "rg-pay", "rg-shared"}; !slices.Equal(got, want) {
+		t.Fatalf("groups %v", got)
+	}
+	if groups[0].desc != "4 resources across 3 resource groups" || groups[1].right != "0 resources" || groups[2].right != "2 resources" {
+		t.Fatalf("all row %q, rg-empty %q, rg-pay %q", groups[0].desc, groups[1].right, groups[2].right)
+	}
+	m = openRow(t, m, "All resources")
+	if got := rowTitles(m); len(got) != 6 || !slices.Contains(got, "rg-pay") {
+		t.Fatalf("global rows %v", got)
+	}
+	m = openRow(t, m, "rg-pay")
+	if got, want := rowTitles(m), []string{"kv-pay", "sb-pay"}; !slices.Equal(got, want) || m.subscription != "s1" || m.top().list.Title != "sub · rg-pay" {
+		t.Fatalf("rg-pay rows %v, subscription %q, title %q", got, m.subscription, m.top().list.Title)
+	}
+	m = press(m, tea.KeyEscape)
+	if m.subscription != allSubscriptions || m.group != "" || len(m.resourceItems()) != 6 {
+		t.Fatalf("after back: subscription %q group %q", m.subscription, m.group)
+	}
+	m = openRow(t, m, "rg-pay")
+	m, _ = m.runCommand("kv")
+	if got, want := rowTitles(m), []string{"kv-pay", "kv-shared"}; !slices.Equal(got, want) || len(m.stack) != 2 || m.subscription != allSubscriptions {
+		t.Fatalf(":kv from group: %v depth %d subscription %q", got, len(m.stack), m.subscription)
+	}
+}
+
 func TestFiltersAreScopedToGroup(t *testing.T) {
 	m := openRow(t, openRow(t, homeModel(), "sub"), "rg-shared")
 	m, _ = m.applyFilters("microsoft.keyvault/vaults", "")

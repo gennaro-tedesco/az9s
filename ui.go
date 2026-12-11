@@ -92,6 +92,11 @@ type level struct {
 	res     item
 	key     string
 	again   job
+	scope   *scope
+}
+
+type scope struct {
+	subscription, subscriptionName, group, typeFilter, tagFilter string
 }
 
 type model struct {
@@ -738,6 +743,10 @@ func (m model) back(msg tea.KeyPressMsg, top *level) (model, tea.Cmd, bool) {
 		m.remember(*top)
 		m.stack = m.stack[:len(m.stack)-1]
 		m.err = nil
+		if s := m.top().scope; s != nil {
+			m.subscription, m.subscriptionName, m.group, m.typeFilter, m.tagFilter = s.subscription, s.subscriptionName, s.group, s.typeFilter, s.tagFilter
+			m.top().scope = nil
+		}
 		return m, nil, true
 	}
 	return m, nil, false
