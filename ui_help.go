@@ -81,8 +81,8 @@ var helpKeys = []helpGroup{
 		{"y", "copy the blob URL"},
 	}},
 	{"Secrets, keys and app settings", []helpEntry{
-		{"enter", "show the value (key: its details)"},
-		{"v", "reveal / hide the value (key: its details) in the list"},
+		{"enter", "show the value (key: its JSON)"},
+		{"v", "reveal / hide the value in the list (key: show its JSON)"},
 		{"y", "copy the value (key: its URI)"},
 	}},
 	{"Charts", []helpEntry{

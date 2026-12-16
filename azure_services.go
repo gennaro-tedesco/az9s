@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"path"
@@ -16,6 +17,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/servicebus/armservicebus"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azcertificates"
+	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 )
 
@@ -72,53 +74,77 @@ func (az *azure) keysClient(vaultID string) (*armkeyvault.KeysClient, *arm.Resou
 	return client, id, err
 }
 
-func (az *azure) keyInfo(ctx context.Context, vaultID, name string) (details, uri string, err error) {
-	client, id, err := az.keysClient(vaultID)
+func (az *azure) key(ctx context.Context, vault, name string) (azkeys.KeyBundle, error) {
+	client, err := cached(&az.mu, az.keys, vault, func() (*azkeys.Client, error) {
+		return azkeys.NewClient("https://"+vault+".vault.azure.net/", az.cred, &azkeys.ClientOptions{ClientOptions: clientOptions()})
+	})
 	if err != nil {
-		return "", "", err
+		return azkeys.KeyBundle{}, err
 	}
-	resp, err := client.Get(ctx, id.ResourceGroupName, id.Name, name, nil)
-	if err != nil {
-		return "", "", err
+	resp, err := client.GetKey(ctx, name, "", nil)
+	return resp.KeyBundle, err
+}
+
+func cliTime(t *time.Time) any {
+	if t == nil {
+		return nil
 	}
-	p := resp.Properties
-	if p == nil {
-		return "", "", nil
+	return t.UTC().Format("2006-01-02T15:04:05-07:00")
+}
+
+func keyJSON(k azkeys.KeyBundle) (string, error) {
+	a, jwk := deref(k.Attributes), deref(k.Key)
+	out := map[string]any{
+		"attributes": map[string]any{
+			"created":         cliTime(a.Created),
+			"enabled":         a.Enabled,
+			"expires":         cliTime(a.Expires),
+			"exportable":      a.Exportable,
+			"hsmPlatform":     a.HSMPlatform,
+			"keySize":         a.KeySize,
+			"notBefore":       cliTime(a.NotBefore),
+			"recoverableDays": a.RecoverableDays,
+			"recoveryLevel":   a.RecoveryLevel,
+			"updated":         cliTime(a.Updated),
+		},
+		"key": map[string]any{
+			"crv":    jwk.Crv,
+			"d":      jwk.D,
+			"dp":     jwk.DP,
+			"dq":     jwk.DQ,
+			"e":      jwk.E,
+			"k":      jwk.K,
+			"keyOps": jwk.KeyOps,
+			"kid":    jwk.KID,
+			"kty":    jwk.Kty,
+			"n":      jwk.N,
+			"p":      jwk.P,
+			"q":      jwk.Q,
+			"qi":     jwk.QI,
+			"t":      jwk.T,
+			"x":      jwk.X,
+			"y":      jwk.Y,
+		},
+		"managed":       k.Managed,
+		"releasePolicy": nil,
+		"tags":          k.Tags,
 	}
-	var lines []string
-	if p.Kty != nil {
-		lines = append(lines, "type: "+string(*p.Kty))
-	}
-	if p.KeySize != nil {
-		lines = append(lines, fmt.Sprintf("size: %d", *p.KeySize))
-	}
-	if p.CurveName != nil {
-		lines = append(lines, "curve: "+string(*p.CurveName))
-	}
-	var ops []string
-	for _, op := range p.KeyOps {
-		ops = append(ops, string(*op))
-	}
-	if len(ops) > 0 {
-		lines = append(lines, "operations: "+strings.Join(ops, ", "))
-	}
-	if a := p.Attributes; a != nil {
-		lines = append(lines, "enabled: "+fmt.Sprint(deref(a.Enabled)))
-		if t := unixTime(a.Created); t != nil {
-			lines = append(lines, "created: "+t.Format(timeLayout))
+	if p := k.ReleasePolicy; p != nil {
+		out["releasePolicy"] = map[string]any{
+			"contentType":   p.ContentType,
+			"encodedPolicy": string(p.EncodedPolicy),
+			"immutable":     p.Immutable,
 		}
-		if t := unixTime(a.Updated); t != nil {
-			lines = append(lines, "updated: "+t.Format(timeLayout))
-		}
-		if t := unixTime(a.Expires); t != nil {
-			lines = append(lines, "expires: "+t.Format(timeLayout))
-		}
 	}
-	uri = deref(p.KeyURI)
-	if uri != "" {
-		lines = append(lines, "uri: "+uri)
+	if a.ExternalKey != nil && a.ExternalKey.ID != nil {
+		out["externalKeyId"] = a.ExternalKey.ID
 	}
-	return strings.Join(lines, "\n"), uri, nil
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	err := enc.Encode(out)
+	return strings.TrimSpace(b.String()), err
 }
 
 func (az *azure) keyPages(vault, vaultID string) pageFunc {

@@ -241,11 +241,8 @@ func showText(res item, crumb string, fetch func(context.Context) (header, conte
 func (m model) secret(it item, action string) job {
 	return func(ctx context.Context) tea.Msg {
 		if it.kind == kindKey {
-			details, uri, err := m.az.keyInfo(ctx, it.id, it.title)
-			if action == "copy" {
-				details = uri
-			}
-			return secretMsg{res: it, value: details, action: action, err: err}
+			k, err := m.az.key(ctx, it.vault, it.title)
+			return secretMsg{res: it, value: string(deref(deref(k.Key).KID)), action: action, err: err}
 		}
 		value, err := m.az.secretValue(ctx, it.vault, it.title)
 		return secretMsg{res: it, value: value, action: action, err: err}
@@ -267,6 +264,21 @@ func (m model) details(it item) job {
 			return "", "", err
 		}
 		return it.typ, highlight(st, content, "details.json", "", width), nil
+	})
+}
+
+func (m model) keyDetails(it item) job {
+	st, width := m.st, m.width
+	return showText(it, it.title, func(ctx context.Context) (string, string, error) {
+		k, err := m.az.key(ctx, it.vault, it.title)
+		if err != nil {
+			return "", "", err
+		}
+		content, err := keyJSON(k)
+		if err != nil {
+			return "", "", err
+		}
+		return "key", highlight(st, content, "key.json", "", width), nil
 	})
 }
 
@@ -324,10 +336,7 @@ func (m model) open(it item) job {
 			return parallel(m.az.secretPages(it.title, it.id), skipForbidden(m.az.keyPages(it.title, it.id)), skipForbidden(m.az.certificatePages(it.title, it.id)))
 		})
 	case kindKey:
-		return showText(it, it.title, func(ctx context.Context) (string, string, error) {
-			details, _, err := m.az.keyInfo(ctx, it.id, it.title)
-			return "key", details, err
-		})
+		return m.keyDetails(it)
 	case kindCertificate:
 		return showText(it, it.title, func(context.Context) (string, string, error) {
 			return "certificate", strings.ReplaceAll(it.desc, " · ", "\n"), nil

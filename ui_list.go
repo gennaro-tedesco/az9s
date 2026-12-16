@@ -38,7 +38,7 @@ func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 		switch it.kind {
 		case kindContainer, kindFolder:
 			right = d.counts[it.blob.key()]
-		case kindSecret, kindSetting, kindKey:
+		case kindSecret, kindSetting:
 			right = maskedValue
 			if v, ok := d.revealed[it.key()]; ok {
 				right = ansi.Truncate(strings.Join(strings.Fields(v), " "), m.Width()/2, "…")
@@ -155,8 +155,11 @@ func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 	it, selected := top.list.SelectedItem().(item)
 	switch msg.String() {
 	case "v":
-		if selected && !m.loading && (it.kind == kindSecret || it.kind == kindSetting || it.kind == kindKey) {
+		if selected && !m.loading && (it.kind == kindSecret || it.kind == kindSetting) {
 			return m.reveal(it)
+		}
+		if selected && it.kind == kindKey {
+			return m.enter(it, selected)
 		}
 	case "p":
 		if selected && !m.loading && it.kind == kindBlob {
