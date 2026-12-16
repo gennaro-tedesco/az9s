@@ -23,6 +23,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resourcegraph/armresourcegraph"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azcertificates"
+	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"golang.org/x/sync/errgroup"
@@ -41,6 +42,7 @@ type azure struct {
 	clients map[string]*azblob.Client
 	vaults  map[string]*azsecrets.Client
 	certs   map[string]*azcertificates.Client
+	keys    map[string]*azkeys.Client
 }
 
 func newAzure(cred azcore.TokenCredential) *azure {
@@ -49,6 +51,7 @@ func newAzure(cred azcore.TokenCredential) *azure {
 		clients: map[string]*azblob.Client{},
 		vaults:  map[string]*azsecrets.Client{},
 		certs:   map[string]*azcertificates.Client{},
+		keys:    map[string]*azkeys.Client{},
 	}
 }
 
@@ -355,6 +358,9 @@ func shortError(err error) string {
 	var re *azcore.ResponseError
 	if errors.As(err, &re) {
 		if re.StatusCode == 403 && re.RawResponse != nil && strings.HasSuffix(re.RawResponse.Request.URL.Host, ".vault.azure.net") {
+			if strings.HasPrefix(re.RawResponse.Request.URL.Path, "/keys/") {
+				return fmt.Sprintf("no key access, needs the 'Key Vault Reader' role, an access policy, or network access (%d %s)", re.StatusCode, re.ErrorCode)
+			}
 			return fmt.Sprintf("no secret access, needs the 'Key Vault Secrets User' role, an access policy, or network access (%d %s)", re.StatusCode, re.ErrorCode)
 		}
 		if hint, ok := errorHints[re.ErrorCode]; ok {
