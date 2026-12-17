@@ -30,6 +30,10 @@ func version() error {
 				return nil
 			}
 		}
+		if v := info.Main.Version; v != "" && v != "(devel)" {
+			fmt.Println(v)
+			return nil
+		}
 	}
 	return errors.New("no installed binary found: version information unavailable")
 }
