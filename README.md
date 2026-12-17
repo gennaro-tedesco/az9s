@@ -9,7 +9,7 @@ az9s: k9s for azure subscriptions
 ## Installation
 
 ```bash
-go install gennaro-tedesco/az9s@latest
+go install github.com/gennaro-tedesco/az9s@latest
 ```
 
 </div>
