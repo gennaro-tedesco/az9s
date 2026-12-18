@@ -37,6 +37,7 @@ type helpView struct {
 var helpKeys = []helpGroup{
 	{"Navigation", []helpEntry{
 		{"enter · double-click", "open the selected item"},
+		{"→", "open the selected subscription"},
 		{"esc", "go back · clear a search · cancel a request"},
 		{"↑ ↓ / k j", "move the cursor · mouse wheel scrolls"},
 		{"← → / pgup pgdown", "previous / next page"},
@@ -47,10 +48,12 @@ var helpKeys = []helpGroup{
 	}},
 	{"Resources", []helpEntry{
 		{"/", "fuzzy search, every word must appear in the name"},
+		{"enter · space · →", "expand a resource group in the group list · enter and space collapse it again"},
+		{"←", "in the group list: fold the open group (or a resource's group), otherwise back like esc"},
 		{"t", "filter by resource type"},
 		{"T", "filter by tag (key=value)"},
 		{":", "open the command bar"},
-		{"i", "show the resource's full JSON"},
+		{"i", "show the full JSON of a resource, resource group or subscription"},
 		{"f", "favorite / unfavorite the resource"},
 		{"o", "open in the Azure portal"},
 		{"y", "copy the resource ID"},
@@ -126,9 +129,11 @@ const helpAbout = "# az9s\n\n" +
 	"Views you open are cached: going back and opening them again shows them at once and refreshes them in the background.\n\n" +
 	"## Subscriptions and resources\n\n" +
 	"The first level lists your subscriptions, plus **All resources** across every subscription. " +
-	"Opening a subscription lists its resource groups; opening a resource group lists its resources. " +
+	"Opening a subscription lists its resource groups. " +
 	"The **All resources** row at the top of the resource groups lists every resource in the subscription, so you can search them all at once.\n\n" +
-	"`t` and `T` work in any list of resources and only cover that list. " +
+	"Resource groups expand in place: `enter`, `space` or `→` shows a group's resources as a tree under it, and `enter` or `space` collapses it again. `←` folds the selected group, or the group of the selected resource; pressed again on a folded group, it goes back like `esc`. " +
+	"Searching with `/` there looks through every resource and shows each match under its resource group; once the search is cleared, the group of the selected resource stays expanded.\n\n" +
+	"`t` and `T` work in any list of resources and only cover that list. In the resource group tree they keep only the groups with matching resources, opened up to show them. " +
 	"The type and tag filters combine, and the list title shows the active ones. Choose **All types** or **All tags** to clear one.\n\n" +
 	"Type commands such as `:kv` open the **All resources** list of the current subscription, or the one across every subscription when run from the subscription list.\n\n" +
 	"## Services\n\n" +

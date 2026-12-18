@@ -28,9 +28,25 @@ type delegate struct {
 	revealed map[string]string
 }
 
+func (d delegate) Height() int  { return d.DefaultDelegate.Height() + d.DefaultDelegate.Spacing() }
+func (d delegate) Spacing() int { return 0 }
+
+func (d delegate) splice(line, part string) string {
+	if part == "" {
+		return line
+	}
+	return ansi.Cut(line, 0, rowIndent) + d.muted.Render(part) + ansi.TruncateLeft(line, rowIndent, "")
+}
+
 func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 	right, note := "", ""
+	head, stem, gap := "", "", ""
+	_, end := m.Paginator.GetSliceBounds(len(m.VisibleItems()))
 	if it, ok := li.(item); ok {
+		head, stem, gap = treeParts(m, index, it)
+		if width := lipgloss.Width(head); width > 0 {
+			m.SetWidth(m.Width() - width)
+		}
 		right = it.right
 		if it.role.note != "" {
 			note = " " + d.muted.Italic(true).Render("("+it.role.note+")")
@@ -56,7 +72,45 @@ func (d delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 	if gap := m.Width() - lipgloss.Width(lines[0]) - lipgloss.Width(right) - 1; right != "" && gap > 0 {
 		lines[0] += strings.Repeat(" ", gap) + d.muted.Render(right)
 	}
+	lines[0] = d.splice(lines[0], head)
+	if len(lines) > 1 {
+		lines[1] = d.splice(lines[1], stem)
+	}
+	if index < end-1 {
+		if gap != "" {
+			gap = strings.Repeat(" ", rowIndent) + d.muted.Render(gap)
+		}
+		lines = append(lines, gap)
+	}
 	fmt.Fprint(w, strings.Join(lines, "\n"))
+}
+
+func nextTreeRow(m list.Model, index int) treeRow {
+	if visible := m.VisibleItems(); index+1 < len(visible) {
+		if it, ok := visible[index+1].(item); ok {
+			return it.tree
+		}
+	}
+	return treeNone
+}
+
+func treeParts(m list.Model, index int, it item) (head, stem, gap string) {
+	next := nextTreeRow(m, index)
+	switch it.tree {
+	case treeTop, treeEmpty:
+		return "  ", "  ", ""
+	case treeGroup:
+		if next == treeLeaf {
+			return "▾ ", "│ ", "│"
+		}
+		return "▸ ", "  ", ""
+	case treeLeaf:
+		if next == treeLeaf {
+			return "├── ", "│   ", "│"
+		}
+		return "╰── ", "    ", ""
+	}
+	return "", "", ""
 }
 
 func (m model) newList(items []list.Item, title string) list.Model {
@@ -101,6 +155,55 @@ func fuzzyFilter(term string, targets []string) []list.Rank {
 		}
 	}
 	return ranks
+}
+
+func treeFilter(items []item) list.FilterFunc {
+	return func(term string, _ []string) []list.Rank {
+		words := strings.Fields(strings.ToLower(term))
+		var ranks []list.Rank
+		group, groupHit, groupAdded := -1, false, false
+		add := func(i int) {
+			it := items[i]
+			offset := len([]rune(it.icon + "  "))
+			var idx []int
+			for _, w := range words {
+				if p, ok := matchWords(strings.ToLower(it.title), []string{w}); ok {
+					idx = append(idx, p...)
+				}
+			}
+			slices.Sort(idx)
+			idx = slices.Compact(idx)
+			for j := range idx {
+				idx[j] += offset
+			}
+			ranks = append(ranks, list.Rank{Index: i, MatchedIndexes: idx})
+		}
+		for i, it := range items {
+			switch it.tree {
+			case treeGroup, treeEmpty:
+				group, groupAdded = i, false
+				_, groupHit = matchWords(strings.ToLower(it.title), words)
+				if groupHit {
+					add(i)
+					groupAdded = true
+				}
+			case treeLeaf:
+				if _, ok := matchWords(strings.ToLower(it.group+" "+it.title+" "+it.typ), words); !groupHit && !ok {
+					continue
+				}
+				if !groupAdded && group >= 0 {
+					add(group)
+					groupAdded = true
+				}
+				add(i)
+			default:
+				if _, ok := matchWords(strings.ToLower(it.title), words); ok {
+					add(i)
+				}
+			}
+		}
+		return ranks
+	}
 }
 
 func matchWords(target string, words []string) ([]int, bool) {
@@ -153,7 +256,14 @@ func rowAt(l list.Model, y int) (int, bool) {
 
 func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 	it, selected := top.list.SelectedItem().(item)
+	if next, cmd, ok := m.treeKey(msg.String(), top); ok {
+		return next, cmd
+	}
 	switch msg.String() {
+	case "right":
+		if selected && it.kind == kindSubscription {
+			return m.enter(it, true)
+		}
 	case "v":
 		if selected && !m.loading && (it.kind == kindSecret || it.kind == kindSetting) {
 			return m.reveal(it)
@@ -191,7 +301,7 @@ func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 			m.err = nil
 			return m, nil
 		}
-		if top.view == viewResources && !m.loading {
+		if (top.view == viewResources || top.view == viewGroups) && !m.loading {
 			m.stack = append(m.stack, level{list: m.newList(rows(m.typeChoices()), "Filter "+m.scopeTitle()+" by type"), crumb: "type filter"})
 			return m, nil
 		}
@@ -201,12 +311,12 @@ func (m model) listKey(msg tea.KeyPressMsg, top *level) (model, tea.Cmd) {
 			m.err = nil
 			return m, nil
 		}
-		if top.view == viewResources && !m.loading {
+		if (top.view == viewResources || top.view == viewGroups) && !m.loading {
 			m.stack = append(m.stack, level{list: m.newList(rows(m.tagChoices()), "Filter "+m.scopeTitle()+" by tag"), crumb: "tag filter"})
 			return m, nil
 		}
 	case "i":
-		if selected && !m.loading && it.kind.isResource() {
+		if selected && !m.loading && (it.kind.isResource() || it.kind == kindSubscription || it.kind == kindResourceGroup) {
 			return m.runCached("details|"+it.key(), m.details(it))
 		}
 		if selected && !m.loading && it.kind == kindBlob {
@@ -258,6 +368,9 @@ func (m model) enter(it item, ok bool) (model, tea.Cmd) {
 	case kindSubscription:
 		m.subscription, m.subscriptionName, m.group, m.typeFilter, m.tagFilter = it.subscription, it.title, "", "", ""
 	case kindAllResources:
+		if m.top().view == viewGroups {
+			m.top().scope = &scope{m.subscription, m.subscriptionName, m.group, m.typeFilter, m.tagFilter}
+		}
 		m.group, m.typeFilter, m.tagFilter = "", "", ""
 		if it.subscription == allSubscriptions {
 			m.subscription, m.subscriptionName = it.subscription, it.title
