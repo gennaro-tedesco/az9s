@@ -37,6 +37,16 @@ const (
 	kindCertificate
 )
 
+type treeRow uint8
+
+const (
+	treeNone treeRow = iota
+	treeTop
+	treeGroup
+	treeEmpty
+	treeLeaf
+)
+
 const resourceGroupType = "microsoft.resources/subscriptions/resourcegroups"
 
 var resourceKinds = map[string]kind{
@@ -155,6 +165,7 @@ type item struct {
 	entity       entityRef
 	site         siteRef
 	role         roleRef
+	tree         treeRow
 }
 
 func (i item) Title() string       { return i.icon + "  " + i.title }

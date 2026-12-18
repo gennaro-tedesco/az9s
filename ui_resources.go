@@ -222,19 +222,151 @@ func groupItems(sub string, resources []item) []item {
 		}
 	}
 	keys := slices.Sorted(maps.Keys(names))
-	items := []item{{kind: kindAllResources, icon: iconAll, title: "All resources", desc: fmt.Sprintf("%d resources across %d resource groups", countResources(resources), len(keys)), subscription: sub}}
+	items := []item{{kind: kindAllResources, icon: iconAll, title: "All resources", desc: fmt.Sprintf("%d resources across %d resource groups", countResources(resources), len(keys)), subscription: sub, tree: treeTop}}
 	for _, k := range keys {
+		row := treeGroup
+		if counts[k] == 0 {
+			row = treeEmpty
+		}
 		items = append(items, item{
 			kind:         kindResourceGroup,
 			icon:         iconGroup,
 			title:        names[k],
-			right:        fmt.Sprintf("%d resources", counts[k]),
+			desc:         fmt.Sprintf("%d resources", counts[k]),
 			id:           "/subscriptions/" + sub + "/resourceGroups/" + names[k],
 			subscription: sub,
 			group:        names[k],
+			tree:         row,
 		})
 	}
 	return items
+}
+
+func treeRows(groups, resources []item, open func(group string) bool) []item {
+	children := map[string][]item{}
+	for _, it := range resources {
+		if it.kind != kindResourceGroup {
+			it.tree = treeLeaf
+			k := strings.ToLower(it.group)
+			children[k] = append(children[k], it)
+		}
+	}
+	var out []item
+	for _, g := range groups {
+		out = append(out, g)
+		if g.tree == treeGroup && open(g.group) {
+			out = append(out, sortItems(children[strings.ToLower(g.group)])...)
+		}
+	}
+	return out
+}
+
+func withoutGroups(src []item) []item {
+	var out []item
+	for _, it := range src {
+		if it.kind != kindResourceGroup {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (m model) groupRows(lv *level) []list.Item {
+	src := m.resourcesFor(m.subscription)
+	typ, tag := m.typeFilter, m.tagFilter
+	if lv.scope != nil {
+		typ, tag = lv.scope.typeFilter, lv.scope.tagFilter
+	}
+	if typ != "" || tag != "" {
+		src = filterResources(withoutGroups(src), typ, tag)
+	}
+	all := lv.list.FilterState() != list.Unfiltered
+	return rows(treeRows(groupItems(m.subscription, src), src, func(g string) bool {
+		return all || lv.expanded[strings.ToLower(g)]
+	}))
+}
+
+func (m model) syncTree() {
+	if len(m.stack) == 0 {
+		return
+	}
+	top := m.top()
+	all := top.list.FilterState() != list.Unfiltered
+	if top.view != viewGroups || all == top.treeAll {
+		return
+	}
+	top.treeAll = all
+	current, _ := top.list.SelectedItem().(item)
+	if !all && current.tree == treeLeaf {
+		if top.expanded == nil {
+			top.expanded = map[string]bool{}
+		}
+		top.expanded[strings.ToLower(current.group)] = true
+	}
+	m.setGroupRows(top, current.key())
+}
+
+func (m model) setGroupRows(lv *level, current string) {
+	items := m.groupRows(lv)
+	lv.list.Filter = fuzzyFilter
+	if lv.list.FilterState() != list.Unfiltered {
+		tree := make([]item, len(items))
+		for i, li := range items {
+			tree[i] = li.(item)
+		}
+		lv.list.Filter = treeFilter(tree)
+	}
+	setItemsNow(&lv.list, items)
+	selectKey(&lv.list, current)
+}
+
+func (m model) treeKey(key string, top *level) (model, tea.Cmd, bool) {
+	if top.view != viewGroups || (key != "left" && key != "right" && key != "space" && key != "enter") {
+		return m, nil, false
+	}
+	it, _ := top.list.SelectedItem().(item)
+	g := strings.ToLower(it.group)
+	if top.expanded == nil {
+		top.expanded = map[string]bool{}
+	}
+	if key == "enter" {
+		switch {
+		case it.tree == treeEmpty:
+			return m, nil, true
+		case it.tree != treeGroup:
+			return m, nil, false
+		case top.list.FilterState() == list.FilterApplied:
+			top.expanded[g] = true
+			next, cmd, _ := m.back(tea.KeyPressMsg{Code: tea.KeyEscape}, top)
+			return next, cmd, true
+		}
+		key = "space"
+	}
+	tree := top.list.FilterState() == list.Unfiltered && (it.tree == treeGroup || it.tree == treeLeaf)
+	if key == "left" && !(tree && (it.tree == treeLeaf || top.expanded[g])) {
+		next, cmd, _ := m.back(tea.KeyPressMsg{Code: tea.KeyEscape}, top)
+		return next, cmd, true
+	}
+	if !tree {
+		return m, nil, false
+	}
+	switch {
+	case key == "left":
+		delete(top.expanded, g)
+		for _, li := range top.list.Items() {
+			if row := li.(item); row.tree == treeGroup && strings.ToLower(row.group) == g {
+				it = row
+			}
+		}
+	case it.tree == treeLeaf:
+		return m, nil, true
+	case key == "space" && top.expanded[g]:
+		delete(top.expanded, g)
+	default:
+		top.expanded[g] = true
+	}
+	m.setGroupRows(top, it.key())
+	return m, nil, true
 }
 
 func (m model) scoped() []item {
@@ -281,8 +413,24 @@ func (m model) resourcesTitle() string {
 	return strings.Join(parts, " · ")
 }
 
+func (m model) filterSource() []item {
+	if m.top().view == viewGroups {
+		return withoutGroups(m.scoped())
+	}
+	return m.scoped()
+}
+
+func (m model) filterLevel() int {
+	for i := len(m.stack) - 1; i >= 0; i-- {
+		if m.stack[i].view == viewResources || m.stack[i].view == viewGroups {
+			return i
+		}
+	}
+	return -1
+}
+
 func (m model) typeChoices() []item {
-	all := filterResources(m.scoped(), "", m.tagFilter)
+	all := filterResources(m.filterSource(), "", m.tagFilter)
 	counts := map[string]int{}
 	for _, r := range all {
 		counts[r.typ]++
@@ -295,7 +443,7 @@ func (m model) typeChoices() []item {
 }
 
 func (m model) tagChoices() []item {
-	all := filterResources(m.scoped(), m.typeFilter, "")
+	all := filterResources(m.filterSource(), m.typeFilter, "")
 	counts := map[string]int{}
 	for _, r := range all {
 		for _, t := range r.tags {
@@ -310,11 +458,24 @@ func (m model) tagChoices() []item {
 }
 
 func (m model) applyFilters(typ, tag string) (model, tea.Cmd) {
-	m.stack = m.stack[:m.resourcesLevel()+1]
+	m.stack = m.stack[:m.filterLevel()+1]
 	m.typeFilter, m.tagFilter = typ, tag
 	view := &m.top().list
 	view.Title = m.resourcesTitle()
 	current := selectedKey(*view)
+	if top := m.top(); top.view == viewGroups {
+		top.expanded = map[string]bool{}
+		if typ != "" || tag != "" {
+			for _, it := range filterResources(withoutGroups(m.scoped()), typ, tag) {
+				top.expanded[strings.ToLower(it.group)] = true
+			}
+		}
+		m.setGroupRows(top, current)
+		if !selectKey(view, current) {
+			view.ResetSelected()
+		}
+		return m, nil
+	}
 	cmd := view.SetItems(rows(m.resourceItems()))
 	if !selectKey(view, current) {
 		view.ResetSelected()
@@ -369,7 +530,8 @@ func (m model) onResources(msg resourcesMsg) (model, tea.Cmd) {
 		case !msg.refresh:
 			continue
 		case m.stack[i].view == viewGroups:
-			items = rows(groupItems(m.subscription, m.resourcesFor(m.subscription)))
+			m.setGroupRows(&m.stack[i], selectedKey(m.stack[i].list))
+			continue
 		case m.stack[i].view == viewResources:
 			items = rows(m.resourceItems())
 		default:

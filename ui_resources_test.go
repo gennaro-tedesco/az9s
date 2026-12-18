@@ -132,7 +132,7 @@ func TestGroupItems(t *testing.T) {
 	if got, want := titles(items), []string{"All resources", "rg-pay", "rg-shared"}; !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	if items[0].desc != "4 resources across 2 resource groups" || items[1].right != "2 resources" || items[1].desc != "" {
+	if items[0].desc != "4 resources across 2 resource groups" || items[1].desc != "2 resources" || items[1].right != "" {
 		t.Fatalf("all row %q, group row desc %q right %q", items[0].desc, items[1].desc, items[1].right)
 	}
 	m := homeModel()
@@ -183,8 +183,8 @@ func TestGlobalResourcesIncludeGroups(t *testing.T) {
 	if got, want := titles(groups), []string{"All resources", "rg-empty", "rg-pay", "rg-shared"}; !slices.Equal(got, want) {
 		t.Fatalf("groups %v", got)
 	}
-	if groups[0].desc != "4 resources across 3 resource groups" || groups[1].right != "0 resources" || groups[2].right != "2 resources" {
-		t.Fatalf("all row %q, rg-empty %q, rg-pay %q", groups[0].desc, groups[1].right, groups[2].right)
+	if groups[0].desc != "4 resources across 3 resource groups" || groups[1].desc != "0 resources" || groups[2].desc != "2 resources" {
+		t.Fatalf("all row %q, rg-empty %q, rg-pay %q", groups[0].desc, groups[1].desc, groups[2].desc)
 	}
 	m = openRow(t, m, "All resources")
 	if got := rowTitles(m); len(got) != 6 || !slices.Contains(got, "rg-pay") {

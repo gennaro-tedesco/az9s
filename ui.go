@@ -80,19 +80,21 @@ type clearInfoMsg struct {
 }
 
 type level struct {
-	view    levelView
-	list    list.Model
-	feed    *feed
-	title   string
-	crumb   string
-	restore string
-	detail  *pager
-	chart   *chartView
-	pim     *pimPanel
-	res     item
-	key     string
-	again   job
-	scope   *scope
+	view     levelView
+	list     list.Model
+	feed     *feed
+	title    string
+	crumb    string
+	restore  string
+	detail   *pager
+	chart    *chartView
+	pim      *pimPanel
+	res      item
+	key      string
+	again    job
+	scope    *scope
+	expanded map[string]bool
+	treeAll  bool
 }
 
 type scope struct {
@@ -469,6 +471,7 @@ func (m model) after() tea.Cmd {
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
+	next.syncTree()
 	if m.err == nil && next.err != nil && len(next.stack) > 0 {
 		next.infoID++
 		id := next.infoID

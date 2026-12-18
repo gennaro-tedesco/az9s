@@ -326,7 +326,7 @@ func (az *azure) details(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	resp, err := client.Resources(ctx, armresourcegraph.QueryRequest{
-		Query:   to.Ptr(fmt.Sprintf("Resources | where id =~ '%s'", id)),
+		Query:   to.Ptr(fmt.Sprintf("Resources | union ResourceContainers | where id =~ '%s'", id)),
 		Options: &armresourcegraph.QueryRequestOptions{ResultFormat: to.Ptr(armresourcegraph.ResultFormatObjectArray)},
 	}, nil)
 	if err != nil {
