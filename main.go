@@ -26,16 +26,27 @@ func version() error {
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range info.Settings {
 			if s.Key == "vcs.revision" {
-				fmt.Println(s.Value)
+				fmt.Println("version", revision(s.Value))
 				return nil
 			}
 		}
 		if v := info.Main.Version; v != "" && v != "(devel)" {
-			fmt.Println(v)
+			fmt.Println("version", revision(v))
 			return nil
 		}
 	}
 	return errors.New("no installed binary found: version information unavailable")
+}
+
+// revision returns the short commit hash from a vcs revision or a module
+// pseudo-version such as v0.0.0-20261217175854-9fdb08759976.
+func revision(v string) string {
+	h := strings.TrimSuffix(v, "+incompatible")
+	h = h[strings.LastIndexByte(h, '-')+1:]
+	if len(h) > 7 {
+		h = h[:7]
+	}
+	return h
 }
 
 func exit(err error) {
