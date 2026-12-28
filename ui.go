@@ -826,5 +826,31 @@ func (m model) status(detail *pager, chart *chartView, fetching bool, loadingMor
 	case detail != nil && detail.query != "":
 		return detail.status()
 	}
-	return m.st.muted.Render(helpHint)
+	left := ""
+	if it, ok := m.selected(); ok && detail == nil && chart == nil && len(actionKeys(it)) > 0 {
+		left = m.st.muted.Render(strings.Join(actionKeys(it), " · "))
+	}
+	gap := max(0, m.width-lipgloss.Width(left)-lipgloss.Width(helpHint)-1)
+	if left != "" {
+		gap = max(1, gap)
+	}
+	return left + strings.Repeat(" ", gap) + m.st.muted.Render(helpHint)
+}
+
+func actionKeys(it item) []string {
+	switch {
+	case it.kind.isResource():
+		return []string{"i info", "f favorite"}
+	case it.kind == kindSubscription, it.kind == kindResourceGroup:
+		return []string{"i info"}
+	case it.kind == kindBlob:
+		return []string{"p preview", "i properties", "d download"}
+	case it.kind == kindContainer, it.kind == kindFolder:
+		return []string{"d download"}
+	case it.kind == kindSecret, it.kind == kindSetting:
+		return []string{"v reveal"}
+	case it.kind == kindKey:
+		return []string{"v json"}
+	}
+	return nil
 }
