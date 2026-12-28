@@ -393,26 +393,25 @@ func footer(m model) string {
 	return ansi.Strip(m.status(m.top().detail, m.top().chart, false, ""))
 }
 
-func TestFooterShowsOnlyHelpHint(t *testing.T) {
+func TestFooterShowsActionKeysAndHelpHint(t *testing.T) {
 	m := homeModel()
-	if got := footer(m); got != helpHint {
-		t.Fatalf("home: %q", got)
+	check := func(name, actions string) {
+		t.Helper()
+		got := footer(m)
+		if !strings.HasPrefix(got, actions) || !strings.HasSuffix(got, helpHint) || ansi.StringWidth(got) != max(m.width-1, ansi.StringWidth(actions)+1+len(helpHint)) {
+			t.Fatalf("%s: %q", name, got)
+		}
 	}
+	check("home", "")
 	m = openRow(t, m, "sub")
 	m.top().list.Select(1)
-	if got := footer(m); got != helpHint {
-		t.Fatalf("resource group row: %q", got)
-	}
+	check("resource group row", "i info")
 	m = openRow(t, m, "rg-pay")
-	if got := footer(m); got != helpHint {
-		t.Fatalf("resource row: %q", got)
-	}
+	check("resource row", "i info · f favorite")
 	m.stack = append(m.stack, level{list: m.newList(rows([]item{
 		{kind: kindSecret, id: "/r/secret", title: "pw", vault: "kv"},
 	}), "mixed"), crumb: "mixed"})
-	if got := footer(m); got != helpHint {
-		t.Fatalf("secret row: %q", got)
-	}
+	check("secret row", "v reveal")
 	if m.top().list.ShowHelp() {
 		t.Fatal("list key legend still shown")
 	}
