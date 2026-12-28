@@ -578,7 +578,7 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 		return m.onKey(msg)
 	}
 	if m.help != nil {
-		return m.helpMouse(msg), nil
+		return m.helpMsg(msg)
 	}
 	if m.cmdline != nil {
 		var cmd tea.Cmd

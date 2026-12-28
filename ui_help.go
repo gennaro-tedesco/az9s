@@ -5,14 +5,17 @@ import (
 	"slices"
 	"strings"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
 const (
-	helpHint   = "? help"
-	helpLegend = "↑↓ scroll · ←→ switch tab · esc close"
+	helpHint          = "? help"
+	helpLegend        = "↑↓ scroll · ←→ switch tab · esc close"
+	helpEntriesLegend = "↑↓ scroll · ←→ switch tab · / search · esc close"
+	helpSearchLegend  = "/ edit search · esc clear"
 )
 
 var helpTabs = []string{"About", "Keys", "Commands"}
@@ -32,6 +35,18 @@ type helpView struct {
 	scroll     int
 	about      []string
 	aboutWidth int
+	search     *textinput.Model
+}
+
+func (h *helpView) typing() bool {
+	return h.search != nil && h.search.Focused()
+}
+
+func (h *helpView) words() []string {
+	if h.search == nil {
+		return nil
+	}
+	return strings.Fields(strings.ToLower(h.search.Value()))
 }
 
 var helpKeys = []helpGroup{
@@ -180,14 +195,37 @@ func (m model) aboutLines() []string {
 	return m.help.about
 }
 
-func (m model) helpLines() []string {
-	switch m.help.tab {
-	case 1:
-		return m.groupLines(helpKeys)
-	case 2:
-		return m.groupLines(helpCommands)
+func matchHelp(groups []helpGroup, words []string) []helpGroup {
+	var matched []helpGroup
+	for _, g := range groups {
+		var entries []helpEntry
+		for _, e := range g.entries {
+			if _, ok := matchWords(strings.ToLower(g.title+" "+e.key+" "+e.text), words); ok {
+				entries = append(entries, e)
+			}
+		}
+		if len(entries) > 0 {
+			matched = append(matched, helpGroup{g.title, entries})
+		}
 	}
-	return m.aboutLines()
+	return matched
+}
+
+func (m model) helpLines() []string {
+	if m.help.tab == 0 {
+		return m.aboutLines()
+	}
+	groups := helpKeys
+	if m.help.tab == 2 {
+		groups = helpCommands
+	}
+	if words := m.help.words(); len(words) > 0 {
+		groups = matchHelp(groups, words)
+	}
+	if len(groups) == 0 {
+		return []string{"  " + m.st.muted.Render("no matches")}
+	}
+	return m.groupLines(groups)
 }
 
 func (m model) helpBodyHeight() int {
@@ -208,23 +246,78 @@ func (m model) helpPage() string {
 	for len(visible) < height {
 		visible = append(visible, "")
 	}
-	return m.tabBar(helpTabs, m.help.tab) + "\n\n" + strings.Join(visible, "\n") + "\n\n" + ansi.Truncate(m.st.muted.Render(helpLegend), m.width, "…")
+	legend := helpEntriesLegend
+	switch {
+	case m.help.tab == 0:
+		legend = helpLegend
+	case m.help.search != nil:
+		legend = helpSearchLegend
+	}
+	footer := m.st.muted.Render(legend)
+	if m.help.typing() {
+		footer = m.help.search.View()
+	}
+	return m.tabBar(helpTabs, m.help.tab) + "\n\n" + strings.Join(visible, "\n") + "\n\n" + ansi.Truncate(footer, m.width, "…")
+}
+
+func (m model) helpSearchKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
+	h := m.help
+	switch msg.String() {
+	case "esc":
+		h.search, h.scroll = nil, 0
+		return m, nil
+	case "enter":
+		h.search.Blur()
+		if len(h.words()) == 0 {
+			h.search = nil
+		}
+		return m, nil
+	}
+	return m, h.updateSearch(msg)
+}
+
+func (h *helpView) updateSearch(msg tea.Msg) tea.Cmd {
+	before := h.search.Value()
+	var cmd tea.Cmd
+	*h.search, cmd = h.search.Update(msg)
+	if h.search.Value() != before {
+		h.scroll = 0
+	}
+	return cmd
 }
 
 func (m model) helpKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	h := m.help
+	if h.typing() && !slices.Contains([]string{"up", "down", "pgup", "pgdown"}, msg.String()) {
+		return m.helpSearchKey(msg)
+	}
 	last := max(0, len(m.helpLines())-m.helpBodyHeight())
 	switch msg.String() {
-	case "esc", "?":
+	case "/":
+		if h.tab == 0 {
+			return m, nil
+		}
+		if h.search == nil {
+			ti := m.newInput("/")
+			h.search = &ti
+		}
+		return m, h.search.Focus()
+	case "esc":
+		if h.search == nil {
+			m.help = nil
+			return m, nil
+		}
+		h.search, h.scroll = nil, 0
+	case "?":
 		m.help = nil
 	case "q":
 		return m, tea.Quit
 	case "left", "h", "shift+tab":
-		h.tab, h.scroll = (h.tab+len(helpTabs)-1)%len(helpTabs), 0
+		h.tab, h.scroll, h.search = (h.tab+len(helpTabs)-1)%len(helpTabs), 0, nil
 	case "right", "l", "tab":
-		h.tab, h.scroll = (h.tab+1)%len(helpTabs), 0
+		h.tab, h.scroll, h.search = (h.tab+1)%len(helpTabs), 0, nil
 	case "1", "2", "3":
-		h.tab, h.scroll = int(msg.String()[0]-'1'), 0
+		h.tab, h.scroll, h.search = int(msg.String()[0]-'1'), 0, nil
 	case "up", "k":
 		h.scroll = max(0, min(h.scroll, last)-1)
 	case "down", "j":
@@ -241,7 +334,7 @@ func (m model) helpKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	return m, nil
 }
 
-func (m model) helpMouse(msg tea.Msg) model {
+func (m model) helpMsg(msg tea.Msg) (model, tea.Cmd) {
 	if w, ok := msg.(tea.MouseWheelMsg); ok {
 		last := max(0, len(m.helpLines())-m.helpBodyHeight())
 		switch w.Button {
@@ -250,6 +343,10 @@ func (m model) helpMouse(msg tea.Msg) model {
 		case tea.MouseWheelDown:
 			m.help.scroll = min(last, m.help.scroll+1)
 		}
+		return m, nil
 	}
-	return m
+	if m.help.typing() {
+		return m, m.help.updateSearch(msg)
+	}
+	return m, nil
 }

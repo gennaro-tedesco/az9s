@@ -379,6 +379,57 @@ func TestHelpPageTabsAndScroll(t *testing.T) {
 	}
 }
 
+func TestHelpSearch(t *testing.T) {
+	m := press(homeModel(), '?')
+	page := func() string { return ansi.Strip(m.View().Content) }
+	typed := func(s string) {
+		for _, r := range s {
+			next, _ := m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+			m = next.(model)
+		}
+	}
+	typed("/")
+	if m.help.search != nil {
+		t.Fatal("search opened on About")
+	}
+	typed("2/TAG filter")
+	if got := page(); m.help.tab != 1 || !strings.Contains(got, "filter by tag") || strings.Contains(got, ":all") || strings.Contains(got, "filter by resource type") {
+		t.Fatalf("search does not match every word in keys only:\n%s", got)
+	}
+	m = press(m, tea.KeyEnter)
+	if !strings.Contains(page(), helpSearchLegend) || !strings.Contains(page(), "filter by tag") {
+		t.Fatalf("enter did not keep the results:\n%s", page())
+	}
+	m = press(m, tea.KeyEscape)
+	if m.help == nil || m.help.search != nil || !strings.Contains(page(), helpEntriesLegend) {
+		t.Fatal("esc did not clear only the search")
+	}
+	typed("/q?hljk1")
+	if m.help == nil || m.help.tab != 1 || m.help.search.Value() != "q?hljk1" || !strings.Contains(page(), "no matches") {
+		t.Fatalf("shortcuts were not typed into the search:\n%s", page())
+	}
+	m = press(m, tea.KeyEscape)
+	typed("/")
+	next, _ := m.Update(tea.PasteMsg{Content: "storage"})
+	m = next.(model)
+	if !strings.Contains(page(), "blob properties") || strings.Contains(page(), ":st") {
+		t.Fatalf("pasted group title not searched:\n%s", page())
+	}
+	m = press(press(m, tea.KeyEnter), tea.KeyRight)
+	if m.help.search != nil || m.help.tab != 2 {
+		t.Fatal("switching tab did not leave the search")
+	}
+	typed("/tag")
+	if !strings.Contains(page(), ":all") || strings.Contains(page(), "filter by tag") {
+		t.Fatalf("search does not match commands only:\n%s", page())
+	}
+	m = press(m, tea.KeyEscape)
+	m = press(m, tea.KeyEscape)
+	if m.help != nil {
+		t.Fatal("esc did not close help")
+	}
+}
+
 func TestPagingKeysHaveNoLetterAliases(t *testing.T) {
 	l := homeModel().top().list
 	if got := l.KeyMap.PrevPage.Keys(); !slices.Equal(got, []string{"left", "pgup"}) {
